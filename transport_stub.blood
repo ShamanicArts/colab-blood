@@ -1,0 +1,204 @@
+/// Deterministic zero-network `Transport` test double for fast unit tests.
+namespace colab_blood
+
+pub struct StubRule {
+    pub method: HttpMethod,
+    pub url_contains: str,
+    pub response: HttpResponse,
+    pub used: bool = false,
+}
+
+pub struct StubWsState {
+    pub url: str,
+    pub sent_texts: Vec<str>,
+    pub sent_binaries: Vec<Vec<u8>>,
+    pub incoming: Vec<WsFrame>,
+    pub recv_idx: u64,
+    pub closed: bool,
+}
+
+pub struct StubTransportState {
+    pub rules: Vec<StubRule>,
+    pub recorded_requests: Vec<HttpRequest>,
+    pub ws_script: Vec<WsFrame>,
+    pub ws_sessions: Vec<StubWsState>,
+}
+
+pub shareable service colab_blood.TransportStubCtrl {
+    fn on_json(method: HttpMethod, url_contains: str, status: u16, json_body: str)
+    fn on_bytes(method: HttpMethod, url_contains: str, status: u16, bytes: Vec<u8>)
+    fn push_ws_frame(frame: WsFrame)
+    fn requests() -> Vec<HttpRequest>
+    fn ws_sent_texts(handle_id: u64) -> Vec<str>
+}
+
+priv fn new_stub_transport_state() -> std.sync.Shared<std.sync.Mutex<StubTransportState>> {
+    std.sync.Shared.new_mutex<StubTransportState>(
+        StubTransportState {
+            rules: [],
+            recorded_requests: [],
+            ws_script: [],
+            ws_sessions: [],
+        }
+    )
+}
+
+priv fn stub_dispatch_request(
+    state: std.sync.Shared<std.sync.Mutex<StubTransportState>>,
+    req: HttpRequest,
+) -> HttpResponse fails { TransportError } {
+    let matched: Option<HttpResponse> = std.sync.Shared.with_mutex(state, { mut s =>
+        s.recorded_requests.push(req.clone())
+        let found: Option<HttpResponse> = .None
+        for i in 0..s.rules.len() {
+            if !s.rules[i].used
+                && s.rules[i].method == req.method
+                && req.url.contains(s.rules[i].url_contains) {
+                s.rules[i].used = true
+                found = .Some(s.rules[i].response.clone())
+                break
+            }
+        }
+        if found is .None {
+            for i in 0..s.rules.len() {
+                if s.rules[i].method == req.method && req.url.contains(s.rules[i].url_contains) {
+                    found = .Some(s.rules[i].response.clone())
+                }
+            }
+        }
+        found
+    })
+    match move matched {
+        .Some(r) => r,
+        .None => fail TransportError.Network {
+            detail: "no stub matched ${req.method.as_str()} ${req.url}",
+        },
+    }
+}
+
+pub layer colab_blood.Transport.Stub: Transport, TransportStubCtrl needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<StubTransportState>> = new_stub_transport_state()
+
+    fn on_json(method: HttpMethod, url_contains: str, status: u16, json_body: str) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.rules.push(StubRule {
+                method,
+                url_contains: url_contains.clone(),
+                response: HttpResponse {
+                    status,
+                    headers: [("Content-Type", "application/json")],
+                    body: std.bytes.of_str(json_body),
+                },
+            })
+        })
+    }
+
+    fn on_bytes(method: HttpMethod, url_contains: str, status: u16, bytes: Vec<u8>) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.rules.push(StubRule {
+                method,
+                url_contains: url_contains.clone(),
+                response: HttpResponse {
+                    status,
+                    headers: [("Content-Type", "application/octet-stream")],
+                    body: bytes.clone(),
+                },
+            })
+        })
+    }
+
+    fn push_ws_frame(frame: WsFrame) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.ws_script.push(frame.clone())
+        })
+    }
+
+    fn requests() -> Vec<HttpRequest> {
+        std.sync.Shared.with_mutex(state, { s => s.recorded_requests.clone() })
+    }
+
+    fn ws_sent_texts(handle_id: u64) -> Vec<str> {
+        std.sync.Shared.with_mutex(state, { s =>
+            if handle_id == 0 || handle_id > s.ws_sessions.len() { [] }
+            else { s.ws_sessions[handle_id - 1].sent_texts.clone() }
+        })
+    }
+
+    fn request(req: HttpRequest) -> HttpResponse fails { TransportError } {
+        stub_dispatch_request(state, req)?
+    }
+
+    fn download_to_file(req: HttpRequest, dest_part_path: str) -> DownloadStats fails { TransportError } {
+        let resp = stub_dispatch_request(state, req)?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail TransportError.HttpStatus { status: resp.status, body: resp.text() }
+        }
+        try { std.sys.Fs.write(dest_part_path, resp.body)? } catch {
+            err => fail TransportError.Io { detail: "stub download write failed: ${err.path}" },
+        }
+        let digest = std.crypto.sha256(resp.body.view_of())
+        DownloadStats {
+            status: resp.status,
+            bytes_written: resp.body.len(),
+            sha256_hex: std.enc.hex_32(digest),
+        }
+    }
+
+    fn ws_open(url: str, _headers: Vec<(str, str)>, _connect_timeout_ms: u64) -> WsHandle fails { TransportError } {
+        let id = std.sync.Shared.with_mutex(state, { mut s =>
+            let script = s.ws_script.clone()
+            s.ws_sessions.push(StubWsState {
+                url: url.clone(),
+                sent_texts: [],
+                sent_binaries: [],
+                incoming: script,
+                recv_idx: 0,
+                closed: false,
+            })
+            s.ws_sessions.len()
+        })
+        WsHandle { id }
+    }
+
+    fn ws_send_text(h: WsHandle, text: str, _timeout_ms: u64) fails { TransportError } {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            if h.id > 0 && h.id <= s.ws_sessions.len() {
+                s.ws_sessions[h.id - 1].sent_texts.push(text.clone())
+            }
+        })
+    }
+
+    fn ws_send_binary(h: WsHandle, data: [u8], _timeout_ms: u64) fails { TransportError } {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            if h.id > 0 && h.id <= s.ws_sessions.len() {
+                let copy: Vec<u8> = Vec.with_capacity(data.len())
+                for i in 0..data.len() { copy.push(data[i]) }
+                s.ws_sessions[h.id - 1].sent_binaries.push(move copy)
+            }
+        })
+    }
+
+    fn ws_recv(h: WsHandle, _timeout_ms: u64) -> WsFrame fails { TransportError } {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            if h.id == 0 || h.id > s.ws_sessions.len() {
+                WsFrame.Closed { code: 1000u16, reason: "missing" }
+            } else {
+                let idx = s.ws_sessions[h.id - 1].recv_idx
+                if idx < s.ws_sessions[h.id - 1].incoming.len() {
+                    s.ws_sessions[h.id - 1].recv_idx = idx + 1
+                    s.ws_sessions[h.id - 1].incoming[idx].clone()
+                } else {
+                    WsFrame.Closed { code: 1000u16, reason: "eof" }
+                }
+            }
+        })
+    }
+
+    fn ws_close(h: WsHandle) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            if h.id > 0 && h.id <= s.ws_sessions.len() {
+                s.ws_sessions[h.id - 1].closed = true
+            }
+        })
+    }
+}

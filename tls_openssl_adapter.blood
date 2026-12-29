@@ -1,0 +1,789 @@
+/// Option A TLS adapter: bridges Blood's first-party `tls.Tls` service (backed by
+/// `tls.openssl.Live` -> OpenSSL 3.0+ `libssl`/`libcrypto`) onto `service http.Tls`.
+///
+/// Because `Transport.Live` runs REST (`http.HttpStream`), streaming `/files/` downloads
+/// (`http.HttpStream`), Jupyter WebSockets (`http.WsClient`), and `/colab/ssh` (`http.WsClient`)
+/// over `service http.Tls`, swapping between Option B (`http.tls.Live`, pure Blood) and
+/// Option A (`OpenSslHttpTls`, OpenSSL 3.0+) is a single `provide` swap with zero duplicated
+/// protocol code.
+namespace colab_blood
+
+priv const OSSL_DEFAULT_HANDSHAKE_TIMEOUT_NS: u64 = 30_000_000_000
+priv const OSSL_WRITE_CHUNK_MAX: u64 = 16_384
+priv const OSSL_RECV_CHUNK: u64 = 16_384
+
+@derive(Copy)
+priv enum OsslSlotState {
+    Free,
+    Open,
+    Leased,
+    Closing,
+}
+
+@derive(Copy)
+priv struct OsslSlot {
+    state: OsslSlotState,
+    gen: u32,
+    box_raw: u64,
+}
+
+priv struct OsslTable {
+    cap: http.TlsMintCap,
+    slots: Vec<OsslSlot>,
+    free_list: Vec<u32>,
+}
+
+priv struct OsslConn {
+    conn: tls.Conn,
+    fd: std.os.Fd,
+    poll: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    rx: Vec<u8>,
+    tx: Vec<u8>,
+    tx_at: u64,
+    plain: Vec<u8>,
+    plain_at: u64,
+    server_name: str,
+    alpn: http.TlsAlpn,
+    established: bool,
+    failed: bool,
+    deadline_ns: u64,
+}
+
+priv const OSSL_BOX_KEY: std.hot.BoxKey<OsslConn> = std.hot.box_key<OsslConn>()
+
+priv fn ossl_make_err(url: str, kind: http.TlsErrorKind, detail: str) -> http.ClientError {
+    http.ClientError.Request {
+        method: .Get,
+        url: url.clone(),
+        kind: .Tls { kind, detail: detail.clone() },
+    }
+}
+
+priv fn ossl_map_tls_err(err: tls.Error, url: str) -> http.ClientError {
+    let kind: http.TlsErrorKind = match err {
+        .Cert { fault, depth: _ } => match fault {
+            .UnknownIssuer => .UnknownCa,
+            .NameMismatch | .NameConstraints => .HostnameMismatch,
+            .Expired | .NotYetValid => .Expired,
+            _ => .BadCert,
+        },
+        .Alert { code, at: _ } => match code {
+            0u8 => .Closed,
+            48u8 => .UnknownCa,
+            45u8 => .Expired,
+            112u8 => .HostnameMismatch,
+            _ => .Handshake,
+        },
+        .Truncated { at: _ } => .Closed,
+        .Protocol { rule: _, at: _ } => .Protocol,
+        .Io { fault: _ } => .Handshake,
+    }
+    let detail: str = ""
+    err.show(mut detail)
+    ossl_make_err(url, kind, detail)
+}
+
+priv fn ossl_map_alpn(alpn: Option<str>) -> http.TlsAlpn {
+    match alpn {
+        .Some(v) => {
+            if v == "h2" { .H2 } else if v == "http/1.1" { .Http11 } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+priv fn ossl_sat_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a <= b { std.u64.MAX } else { a + b }
+}
+
+priv fn ossl_wait_fd(
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    fd: std.os.Fd,
+    want_write: bool,
+    deadline_ns: Option<u64>,
+) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    std.sys.Poll.modify(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, interest)?
+    let wait_ns: Option<u64> = match deadline_ns {
+        .Some(dl) => {
+            let now = std.sys.Clock.now()
+            if now >= dl { return false }
+            .Some(dl - now)
+        },
+        .None => .None,
+    }
+    let n = std.sys.Poll.wait(mut poll, mut events, wait_ns)?
+    if n == 0 {
+        if deadline_ns is .Some(dl) && std.sys.Clock.now() >= dl {
+            return false
+        }
+    }
+    true
+}
+
+/// Drains as many pending ciphertext bytes from `c.tx[c.tx_at..]` to `c.fd` as the non-blocking
+/// socket accepts. Returns `true` when all buffered ciphertext has been sent.
+priv fn ossl_try_flush_tx(mut c: OsslConn) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw_vec = std.mem.replace(mut c.tx, [])
+    let tx_bytes = std.bytes.Bytes.from_vec(move raw_vec)
+    let res: Result<bool, std.sys.IoError> = try {
+        let done = loop {
+            if c.tx_at >= tx_bytes.len() { break true }
+            let step: Option<u64> = try {
+                .Some(std.sys.Net.send_from(c.fd, tx_bytes, c.tx_at)?)
+            } catch {
+                err => {
+                    if err.kind is .WouldBlock {
+                        break false
+                    }
+                    if err.kind is .Other { code } && code == std.os.EINTR {
+                        .None
+                    } else {
+                        fail err
+                    }
+                },
+            }
+            if step is .Some(n) {
+                if n == 0 { break false }
+                c.tx_at += n
+            }
+        }
+        .Ok(done)
+    } catch { err => .Err(err) }
+    c.tx = std.bytes.Bytes.into_vec(move tx_bytes)
+    match move res {
+        .Ok(true) => {
+            c.tx.clear()
+            c.tx_at = 0
+            true
+        },
+        .Ok(false) => false,
+        .Err(err) => fail std.sys.IoError { kind: err.kind, path: err.path.clone() },
+    }
+}
+
+/// Reads available ciphertext from `c.fd` into `c.rx`.
+/// Returns: `.Some(0)` on peer EOF, `.Some(n)` on bytes read, `.None` on `WouldBlock`.
+priv fn ossl_try_recv_rx(mut c: OsslConn) -> Option<u64> needs { std.sys.Net } fails { std.sys.IoError } {
+    let scratch = std.bytes.Bytes.with_capacity(OSSL_RECV_CHUNK)
+    loop {
+        scratch.clear()
+        let step: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(c.fd, mut scratch, OSSL_RECV_CHUNK)?)
+        } catch {
+            err => {
+                if err.kind is .WouldBlock {
+                    return .None
+                }
+                if err.kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                fail err
+            },
+        }
+        if step is .Some(n) {
+            if n > 0 {
+                let view = scratch.view_of()
+                for i in 0..view.len() {
+                    c.rx.push(view[i])
+                }
+            }
+            return .Some(n)
+        }
+    }
+}
+
+priv fn ossl_close_conn(move c: OsslConn) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let OsslConn {
+        conn, fd, poll, events: _, rx: _, tx, tx_at: _,
+        plain: _, plain_at: _, server_name: _, alpn: _,
+        established, failed, deadline_ns: _,
+    } = move c
+    if established && !failed {
+        tx.clear()
+        if tls.Tls.close_notify(move conn, mut tx) && tx.len() > 0 {
+            let tx_b = std.bytes.Bytes.from_vec(move tx)
+            let _ = try { std.sys.Net.send_from(fd, tx_b, 0)? } catch { _ => 0 }
+        }
+    } else {
+        tls.Tls.close(move conn)
+    }
+    let _ = try { std.sys.Poll.close(mut poll)? } catch { _ => () }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn ossl_release_without_closing_fd(move c: OsslConn) needs { tls.Tls, std.sys.Poll } {
+    let OsslConn {
+        conn, fd, poll, events: _, rx: _, tx: _, tx_at: _,
+        plain: _, plain_at: _, server_name: _, alpn: _,
+        established: _, failed: _, deadline_ns: _,
+    } = move c
+    tls.Tls.close(move conn)
+    let _ = try { std.sys.Poll.close(mut poll)? } catch { _ => () }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn ossl_drive_handshake(mut c: OsslConn, limit_deadline_ns: Option<u64>) -> Option<http.TlsAlpn>
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.ClientError } {
+    let eff_deadline: u64 = match limit_deadline_ns {
+        .Some(d) => if d < c.deadline_ns { d } else { c.deadline_ns },
+        .None => c.deadline_ns,
+    }
+    loop {
+        if c.failed {
+            fail ossl_make_err(c.server_name, .Closed, "TLS connection already failed")
+        }
+        if !c.established {
+            let step_res: tls.Step = try {
+                tls.Tls.step(c.conn, mut c.rx, mut c.tx)?
+            } catch {
+                err => {
+                    // Best-effort flush of any fatal alert before failing.
+                    let _ = try { ossl_try_flush_tx(mut c)? } catch { _ => false }
+                    c.failed = true
+                    fail ossl_map_tls_err(err, c.server_name)
+                },
+            }
+            match step_res {
+                .Established { peer } => {
+                    c.alpn = ossl_map_alpn(peer.alpn)
+                    c.established = true
+                },
+                .NeedMore => (),
+            }
+        }
+
+        let flushed = try { ossl_try_flush_tx(mut c)? } catch {
+            err => {
+                c.failed = true
+                fail ossl_make_err(c.server_name, .Handshake, "TLS send failed: ${err.path}")
+            },
+        }
+        if c.established && flushed {
+            return .Some(c.alpn)
+        }
+
+        if !c.established {
+            let got = try { ossl_try_recv_rx(mut c)? } catch {
+                err => {
+                    c.failed = true
+                    fail ossl_make_err(c.server_name, .Handshake, "TLS recv failed: ${err.path}")
+                },
+            }
+            match got {
+                .Some(0) => {
+                    c.failed = true
+                    fail ossl_make_err(c.server_name, .Closed, "peer closed during TLS handshake")
+                },
+                .Some(_) => continue,
+                .None => (),
+            }
+        }
+
+        if std.sys.Clock.now() >= eff_deadline {
+            if limit_deadline_ns is .Some(d) && d < c.deadline_ns {
+                return .None
+            }
+            c.failed = true
+            fail ossl_make_err(c.server_name, .Handshake, "TLS handshake timed out")
+        }
+
+        let want_write = c.tx_at < c.tx.len()
+        let ready = try {
+            ossl_wait_fd(mut c.poll, mut c.events, c.fd, want_write, .Some(eff_deadline))?
+        } catch {
+            err => {
+                c.failed = true
+                fail ossl_make_err(c.server_name, .Handshake, "poll failed during TLS handshake: ${err.path}")
+            },
+        }
+        if !ready {
+            if limit_deadline_ns is .Some(d) && d < c.deadline_ns {
+                return .None
+            }
+            c.failed = true
+            fail ossl_make_err(c.server_name, .Handshake, "TLS handshake timed out")
+        }
+    }
+}
+
+priv fn ossl_prepare_conn(
+    fd_raw: u64,
+    config: http.TlsConnectConfig,
+) -> OsslConn
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { http.ClientError } {
+    if fd_raw > std.i32.MAX.to_u64() {
+        fail ossl_make_err(config.server_name, .Handshake, "fd out of range")
+    }
+    let parsed_name = try { tls.ServerName.parse(config.server_name)? } catch {
+        tls.BadServerName {} => fail ossl_make_err(config.server_name, .Handshake, "invalid server name"),
+    }
+    let roots = try { tls.TrustStore.system()? } catch {
+        err => fail ossl_map_tls_err(err, config.server_name),
+    }
+    let shared_roots = std.sync.Shared.new<tls.TrustStore>(move roots)
+    let raw_seed = try { std.sys.Random.bytes(32)? } catch {
+        _ => {
+            std.sync.Shared.release(move shared_roots)
+            fail ossl_make_err(config.server_name, .Handshake, "random seed failed")
+        },
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        if i < raw_seed.len() { seed[i] = raw_seed[i] }
+    }
+    let alpn_list: Vec<str> = []
+    if config.alpn_h2 { alpn_list.push("h2") }
+    alpn_list.push("http/1.1")
+    let conn_res: Result<tls.Conn, tls.Error> = try {
+        .Ok(tls.Tls.open_client(
+            parsed_name,
+            shared_roots,
+            alpn_list.view_of(),
+            [],
+            seed,
+            std.sys.Clock.wall(),
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    std.sync.Shared.release(move shared_roots)
+    let conn = match move conn_res {
+        .Ok(c) => c,
+        .Err(err) => fail ossl_map_tls_err(err, config.server_name),
+    }
+
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch {
+        err => .Err(err),
+    }
+    let poll = match move poll_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            tls.Tls.close(move conn)
+            fail ossl_make_err(config.server_name, .Handshake, "poll open: ${err.path}")
+        },
+    }
+    let fd: std.os.Fd = std.os.from_raw(fd_raw.to_i32())
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch { _ => false }
+    if !nb_ok {
+        let _ = try { std.sys.Poll.close(mut poll)? } catch { _ => () }
+        let _ = std.os.into_raw(move fd)
+        tls.Tls.close(move conn)
+        fail ossl_make_err(config.server_name, .Handshake, "set_nonblocking failed")
+    }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(
+            mut poll,
+            fd.borrow(),
+            std.sys.Token { raw: 1 },
+            std.sys.Interest.of(.Readable).with(.Writable),
+        )?
+        true
+    } catch { _ => false }
+    if !reg_ok {
+        let _ = try { std.sys.Poll.close(mut poll)? } catch { _ => () }
+        let _ = std.os.into_raw(move fd)
+        tls.Tls.close(move conn)
+        fail ossl_make_err(config.server_name, .Handshake, "poll register failed")
+    }
+    let now = std.sys.Clock.now()
+    let timeout_ns: u64 = if config.timeout_ms > 0 {
+        config.timeout_ms * 1_000_000
+    } else {
+        OSSL_DEFAULT_HANDSHAKE_TIMEOUT_NS
+    }
+    OsslConn {
+        conn,
+        fd,
+        poll,
+        events: [],
+        rx: [],
+        tx: [],
+        tx_at: 0,
+        plain: [],
+        plain_at: 0,
+        server_name: config.server_name.clone(),
+        alpn: .None,
+        established: false,
+        failed: false,
+        deadline_ns: ossl_sat_add(now, timeout_ns),
+    }
+}
+
+priv fn ossl_alloc_slot(
+    table: std.sync.Shared<std.sync.Mutex<OsslTable>>,
+    move conn: OsslConn,
+    server_name: str,
+) -> http.TlsStream needs { tls.Tls, std.sys.Poll } fails { http.ClientError } {
+    let box_raw: u64 = match std.hot.try_box_new_shared_with_key<OsslConn>(move conn, OSSL_BOX_KEY) {
+        .Ok(v) => v,
+        .Err(back) => {
+            ossl_release_without_closing_fd(move back)
+            fail ossl_make_err(server_name, .Handshake, "OpenSSL box table full")
+        },
+    }
+    let minted: Option<http.TlsStream> = std.sync.Shared.with_mutex(table, { mut t =>
+        let pop_res: Option<u32> = try { .Some(t.free_list.pop()?) } catch { _ => .None }
+        if pop_res is .Some(idx) {
+            let i = idx.to_u64()
+            let g = t.slots[i].gen
+            t.slots[i] = OsslSlot { state: .Open, gen: g, box_raw }
+            .Some(http.TlsStream.mint(t.cap, idx, g))
+        } else {
+            let idx = t.slots.len().to_u32()
+            t.slots.push(OsslSlot { state: .Open, gen: 1u32, box_raw })
+            .Some(http.TlsStream.mint(t.cap, idx, 1u32))
+        }
+    })
+    match move minted {
+        .Some(stream) => stream,
+        .None => fail ossl_make_err(server_name, .Handshake, "failed to allocate TLS slot"),
+    }
+}
+
+priv fn ossl_claim(
+    table: std.sync.Shared<std.sync.Mutex<OsslTable>>,
+    s: http.TlsStream,
+) -> (u32, u32, std.hot.BoxLease<OsslConn>, OsslConn) fails { http.ClientError } {
+    let acquired: Option<(u32, u32, u64)> = std.sync.Shared.with_mutex(table, { mut t =>
+        match http.TlsStream.parts(t.cap, s) {
+            .Some((slot, gen)) => {
+                let i = slot.to_u64()
+                if i < t.slots.len() && t.slots[i].gen == gen && (t.slots[i].state is .Open) {
+                    let raw = t.slots[i].box_raw
+                    t.slots[i].state = .Leased
+                    .Some((slot, gen, raw))
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    })
+    let (slot, gen, box_raw) = acquired ?? fail ossl_make_err("", .Closed, "invalid or closed OpenSSL TLS handle")
+    match std.hot.try_box_ticket<OsslConn>(box_raw, OSSL_BOX_KEY) {
+        .Claimed(ticket) => {
+            let (lease, conn) = std.hot.box_open<OsslConn>(move ticket)
+            (slot, gen, move lease, move conn)
+        },
+        .Busy => fail ossl_make_err("", .Protocol, "OpenSSL TLS stream busy"),
+        .Invalid => fail ossl_make_err("", .Closed, "OpenSSL TLS stream invalid"),
+    }
+}
+
+priv fn ossl_restore(
+    table: std.sync.Shared<std.sync.Mutex<OsslTable>>,
+    slot: u32,
+    gen: u32,
+    move lease: std.hot.BoxLease<OsslConn>,
+    move conn: OsslConn,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let should_close = std.sync.Shared.with_mutex(table, { mut t =>
+        let i = slot.to_u64()
+        if i < t.slots.len() && t.slots[i].gen == gen {
+            if t.slots[i].state is .Closing {
+                t.slots[i].state = .Free
+                t.slots[i].gen = t.slots[i].gen + 1u32
+                t.slots[i].box_raw = 0
+                t.free_list.push(slot)
+                true
+            } else {
+                t.slots[i].state = .Open
+                false
+            }
+        } else {
+            true
+        }
+    })
+    if should_close {
+        std.hot.box_retire(move lease)
+        ossl_close_conn(move conn)
+    } else {
+        std.hot.box_restore(move lease, move conn)
+    }
+}
+
+priv fn new_ossl_table() -> std.sync.Shared<std.sync.Mutex<OsslTable>> {
+    std.sync.Shared.new_mutex<OsslTable>(
+        OsslTable { cap: http.TlsIssuer.next(), slots: [], free_list: [] }
+    )
+}
+
+/// Option A `http.Tls` provider backed by `tls.Tls` (use with `tls.openssl.Sys` + `tls.openssl.Live`).
+pub layer colab_blood.OpenSslHttpTls: http.Tls
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let table: std.sync.Shared<std.sync.Mutex<OsslTable>> = new_ossl_table()
+
+    fn connect(fd_raw_or_token: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        let conn = ossl_prepare_conn(fd_raw_or_token, config)?
+        let res: Result<Option<http.TlsAlpn>, http.ClientError> = try {
+            .Ok(ossl_drive_handshake(mut conn, .None)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move res {
+            .Ok(.Some(alpn)) => {
+                let stream = ossl_alloc_slot(table, move conn, config.server_name)?
+                http.TlsOpened { stream, alpn }
+            },
+            .Ok(.None) => {
+                ossl_release_without_closing_fd(move conn)
+                fail ossl_make_err(config.server_name, .Handshake, "TLS handshake timed out")
+            },
+            .Err(err) => {
+                ossl_release_without_closing_fd(move conn)
+                fail err.clone()
+            },
+        }
+    }
+
+    fn connect_start(fd_raw_or_token: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+        let conn = ossl_prepare_conn(fd_raw_or_token, config)?
+        ossl_alloc_slot(table, move conn, config.server_name)?
+    }
+
+    fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        let (slot, gen, lease, conn) = ossl_claim(table, s)?
+        let limit: Option<u64> = match timeout_ns {
+            .Some(ns) => .Some(ossl_sat_add(std.sys.Clock.now(), ns)),
+            .None => .None,
+        }
+        let res: Result<Option<http.TlsAlpn>, http.ClientError> = try {
+            .Ok(ossl_drive_handshake(mut conn, limit)?)
+        } catch {
+            err => .Err(err),
+        }
+        ossl_restore(table, slot, gen, move lease, move conn)
+        match move res {
+            .Ok(v) => v,
+            .Err(err) => fail err.clone(),
+        }
+    }
+
+    fn read_within(s: http.TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        if max_bytes == 0 { return .Some([]) }
+        let (slot, gen, lease, conn) = ossl_claim(table, s)?
+        let deadline: Option<u64> = match timeout_ns {
+            .Some(ns) => .Some(ossl_sat_add(std.sys.Clock.now(), ns)),
+            .None => .None,
+        }
+        let res: Result<Option<Vec<u8>>, http.ClientError> = try {
+            if !conn.established {
+                fail ossl_make_err(conn.server_name, .Protocol, "read before TLS handshake completed")
+            }
+            if conn.failed {
+                fail ossl_make_err(conn.server_name, .Closed, "TLS connection failed")
+            }
+            loop {
+                // Drain buffered plaintext first.
+                if conn.plain_at < conn.plain.len() {
+                    let avail = conn.plain.len() - conn.plain_at
+                    let take = if avail < max_bytes { avail } else { max_bytes }
+                    let out: Vec<u8> = Vec.with_capacity(take)
+                    for i in 0..take {
+                        out.push(conn.plain[conn.plain_at + i])
+                    }
+                    conn.plain_at += take
+                    if conn.plain_at >= conn.plain.len() {
+                        conn.plain.clear()
+                        conn.plain_at = 0
+                    }
+                    break .Ok(.Some(move out))
+                }
+                // Try opening a TLS record from already-buffered ciphertext.
+                let opened = try {
+                    tls.Tls.open_record(conn.conn, mut conn.rx, mut conn.plain, mut conn.tx)?
+                } catch {
+                    err => {
+                        let _ = try { ossl_try_flush_tx(mut conn)? } catch { _ => false }
+                        conn.failed = true
+                        fail ossl_map_tls_err(err, conn.server_name)
+                    },
+                }
+                if conn.tx_at < conn.tx.len() {
+                    let _ = try { ossl_try_flush_tx(mut conn)? } catch { _ => false }
+                }
+                match opened {
+                    .Data => {
+                        if conn.plain_at < conn.plain.len() { continue }
+                    },
+                    .Handled => continue,
+                    .PeerClosed => break .Ok(.Some([])),
+                    .NeedMore => (),
+                }
+                // Pull more ciphertext from socket.
+                let got = try { ossl_try_recv_rx(mut conn)? } catch {
+                    err => {
+                        conn.failed = true
+                        fail ossl_make_err(conn.server_name, .Closed, "TLS socket recv: ${err.path}")
+                    },
+                }
+                match got {
+                    .Some(0) => {
+                        if tls.Tls.peer_closed(conn.conn) {
+                            break .Ok(.Some([]))
+                        }
+                        conn.failed = true
+                        break .Ok(.Some([]))
+                    },
+                    .Some(_) => continue,
+                    .None => (),
+                }
+                if deadline is .Some(dl) && std.sys.Clock.now() >= dl {
+                    break .Ok(.None)
+                }
+                let want_write = conn.tx_at < conn.tx.len()
+                let ready = try {
+                    ossl_wait_fd(mut conn.poll, mut conn.events, conn.fd, want_write, deadline)?
+                } catch {
+                    err => {
+                        conn.failed = true
+                        fail ossl_make_err(conn.server_name, .Closed, "TLS poll wait: ${err.path}")
+                    },
+                }
+                if !ready {
+                    break .Ok(.None)
+                }
+                if conn.tx_at < conn.tx.len() {
+                    let _ = try { ossl_try_flush_tx(mut conn)? } catch { _ => false }
+                }
+            }
+        } catch {
+            err => .Err(err),
+        }
+        ossl_restore(table, slot, gen, move lease, move conn)
+        match move res {
+            .Ok(v) => v,
+            .Err(err) => fail err.clone(),
+        }
+    }
+
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        let (slot, gen, lease, conn) = ossl_claim(table, s)?
+        let deadline: Option<u64> = match timeout_ns {
+            .Some(ns) => .Some(ossl_sat_add(std.sys.Clock.now(), ns)),
+            .None => .None,
+        }
+        let res: Result<Option<u64>, http.ClientError> = try {
+            if !conn.established {
+                fail ossl_make_err(conn.server_name, .Protocol, "write before TLS handshake completed")
+            }
+            if conn.failed {
+                fail ossl_make_err(conn.server_name, .Closed, "TLS connection failed")
+            }
+            let sealed_n: u64 = 0
+            if data.len() > 0 && conn.tx_at >= conn.tx.len() {
+                let take = if data.len() > OSSL_WRITE_CHUNK_MAX { OSSL_WRITE_CHUNK_MAX } else { data.len() }
+                let chunk: Vec<u8> = Vec.with_capacity(take)
+                for i in 0..take { chunk.push(data[i]) }
+                try {
+                    tls.Tls.seal(conn.conn, chunk.view_of(), mut conn.tx)?
+                } catch {
+                    err => {
+                        conn.failed = true
+                        fail ossl_map_tls_err(err, conn.server_name)
+                    },
+                }
+                sealed_n = take
+            }
+            loop {
+                let flushed = try { ossl_try_flush_tx(mut conn)? } catch {
+                    err => {
+                        conn.failed = true
+                        fail ossl_make_err(conn.server_name, .Closed, "TLS socket send: ${err.path}")
+                    },
+                }
+                if flushed {
+                    break .Ok(.Some(sealed_n))
+                }
+                if sealed_n > 0 {
+                    // Already sealed into tx buffer; report accepted bytes so caller never double-seals.
+                    break .Ok(.Some(sealed_n))
+                }
+                if deadline is .Some(dl) && std.sys.Clock.now() >= dl {
+                    break .Ok(.None)
+                }
+                let ready = try {
+                    ossl_wait_fd(mut conn.poll, mut conn.events, conn.fd, true, deadline)?
+                } catch {
+                    err => {
+                        conn.failed = true
+                        fail ossl_make_err(conn.server_name, .Closed, "TLS poll wait: ${err.path}")
+                    },
+                }
+                if !ready {
+                    break .Ok(.None)
+                }
+            }
+        } catch {
+            err => .Err(err),
+        }
+        ossl_restore(table, slot, gen, move lease, move conn)
+        match move res {
+            .Ok(v) => v,
+            .Err(err) => fail err.clone(),
+        }
+    }
+
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        let (slot, gen, lease, conn) = ossl_claim(table, s)?
+        let res: Result<http.TlsPeerInfo, http.ClientError> = if !conn.established {
+            .Err(ossl_make_err(conn.server_name, .Protocol, "handshake not completed"))
+        } else if conn.failed {
+            .Err(ossl_make_err(conn.server_name, .Closed, "connection failed"))
+        } else {
+            .Ok(http.TlsPeerInfo { server_name: conn.server_name.clone(), alpn: conn.alpn })
+        }
+        ossl_restore(table, slot, gen, move lease, move conn)
+        match move res {
+            .Ok(info) => info,
+            .Err(err) => fail err.clone(),
+        }
+    }
+
+    fn close(move s: http.TlsStream) {
+        let retire_raw: Option<u64> = std.sync.Shared.with_mutex(table, { mut t =>
+            match http.TlsStream.unpack(t.cap, move s) {
+                .Some((slot, gen)) => {
+                    let i = slot.to_u64()
+                    if i < t.slots.len() && t.slots[i].gen == gen {
+                        match t.slots[i].state {
+                            .Open => {
+                                let raw = t.slots[i].box_raw
+                                t.slots[i].state = .Free
+                                t.slots[i].gen = t.slots[i].gen + 1u32
+                                t.slots[i].box_raw = 0
+                                t.free_list.push(slot)
+                                .Some(raw)
+                            },
+                            .Leased => {
+                                t.slots[i].state = .Closing
+                                .None
+                            },
+                            _ => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        })
+        if retire_raw is .Some(raw) {
+            if std.hot.try_box_into_inner<OsslConn>(raw) is .Some(conn) {
+                ossl_close_conn(move conn)
+            }
+        }
+    }
+}

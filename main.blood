@@ -1,0 +1,45 @@
+/// Entry point for `colab-blood`.
+///
+/// Selects the active TLS backend at the composition root via Blood `provide`:
+/// - `--transport=pure` (Option B, default): 100% pure Blood (`http.tls.Live`)
+/// - `--transport=openssl` (Option A): OpenSSL 3.0+ (`tls.openssl.Sys` + `tls.openssl.Live` + `OpenSslHttpTls`)
+namespace colab_blood
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let env_t = std.sys.Env.var("COLAB_BLOOD_TRANSPORT")
+        let parsed_res: Result<ParsedCli, CliParseError> = try {
+            .Ok(parse_cli_args(args, env_t)?)
+        } catch {
+            err => .Err(err),
+        }
+        let parsed = match parsed_res {
+            .Ok(p) => p,
+            .Err(.BadArg { detail }) => {
+                std.sys.Stdio.eprintln("error: $detail")
+                return 2u8
+            },
+        }
+        match parsed.opts.transport {
+            .Pure => provide {
+                http.DnsLookup,
+                http.tls.Live,
+                Transport.Live,
+                SecretStore.SecretTool,
+            } {
+                dispatch_cli(parsed)
+            },
+            .OpenSsl => provide {
+                http.DnsLookup,
+                tls.openssl.Sys,
+                tls.openssl.Live,
+                OpenSslHttpTls,
+                Transport.Live,
+                SecretStore.SecretTool,
+            } {
+                dispatch_cli(parsed)
+            },
+        }
+    }
+}

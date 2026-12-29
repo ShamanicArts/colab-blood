@@ -1,0 +1,740 @@
+/// CLI argument parser and command dispatcher for `colab-blood`.
+namespace colab_blood
+
+pub const VERSION: str = "0.1.0-blood"
+
+@derive(std.Eq, std.Show)
+pub struct GlobalOpts {
+    pub transport: TransportKind = .Pure,
+    pub config_dir: Option<str> = .None,
+    pub quota_project: Option<str> = .None,
+    pub session: Option<str> = .None,
+    pub json_out: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub enum Command {
+    Help,
+    Version,
+    WhoAmI,
+    Usage,
+    Specs,
+    Sessions { remote: bool },
+    Status,
+    New { gpu: Option<str>, tpu: Option<str>, high_mem: bool },
+    Stop { all: bool },
+    Exec { code: str, timeout_secs: u64, env_vars: Vec<(str, str)> },
+    Run { script_path: str, timeout_secs: u64, env_vars: Vec<(str, str)> },
+    Ls { remote_path: str },
+    Download { remote_path: str, local_path: Option<str> },
+    Upload { local_path: str, remote_path: Option<str> },
+    Rm { remote_path: str },
+    Ssh { proxy_mode: bool, pubkey: Option<str> },
+}
+
+@derive(std.Eq, std.Show)
+pub struct ParsedCli {
+    pub opts: GlobalOpts,
+    pub cmd: Command,
+}
+
+@derive(std.Eq, std.Show)
+pub enum CliParseError {
+    BadArg { detail: str },
+}
+
+pub fn help_text() -> str {
+    """
+    colab-blood $VERSION — Zero-slop native Google Colab CLI in Blood 0.0.26
+
+USAGE:
+  colab-blood [GLOBAL OPTIONS] <COMMAND> [ARGS...]
+
+GLOBAL OPTIONS:
+  --transport=pure|openssl   TLS backend (default: pure; env: COLAB_BLOOD_TRANSPORT)
+                             pure    = Option B: 100% pure Blood TLS 1.3 (http.tls.Live)
+                             openssl = Option A: OpenSSL 3.0+ TLS 1.3 (tls.openssl.Live)
+  -s, --session <name>       Target session name (default: default)
+  --config-dir <dir>         Override config dir (default: ~/.config/colab-cli)
+  --quota-project <id>       Override GCP quota project (x-goog-user-project)
+  --json                     Emit machine-readable JSON where supported
+  -v, --version              Show version and transport support
+  -h, --help                 Show this help
+
+COMMANDS:
+  whoami                     Verify OAuth token & print Google account email
+  usage                      Show compute unit (CCU) balance and hourly burn rate
+  specs                      List available Public API runtime specs
+  sessions [--remote]        List tracked sessions (and live Public API runtimes)
+  status                     Show active session and remote runtime status
+  new [--gpu T4|L4|G4|A100|H100] [--tpu V5E1|V6E1] [--high-mem] [-s NAME]
+                             Allocate a new Colab runtime via Public API
+  stop [-s NAME] [--all]     Stop session(s); --all also kills remote orphan runtimes
+  exec [-s NAME] [--timeout S] [--env K=V] <CODE | ->
+                             Execute Python code on the kernel (streaming output)
+  run  [-s NAME] [--timeout S] [--env K=V] <SCRIPT.py>
+                             Run a local Python script on the kernel
+  ls   [-s NAME] [PATH]      List files on the runtime
+  download [-s NAME] <REMOTE> [LOCAL]
+                             Stream-download via /files/ (1 MiB chunks, flat RSS, SHA-256)
+  upload [-s NAME] <LOCAL> [REMOTE]
+                             Upload a local file to the runtime
+  rm   [-s NAME] <REMOTE>    Remove a remote file
+  ssh  [-s NAME] --proxy-mode [--pubkey PATH]
+                             Run OpenSSH ProxyCommand binary bridge over /colab/ssh
+"""
+}
+
+priv fn parse_env_pair(raw: str) -> (str, str) fails { CliParseError } {
+    let eq_res: Option<u64> = try { .Some(raw.find("=")?) } catch { _ => .None }
+    let idx = eq_res ?? fail CliParseError.BadArg { detail: "--env expects KEY=VALUE, got '$raw'" }
+    if idx == 0 {
+        fail CliParseError.BadArg { detail: "--env key cannot be empty in '$raw'" }
+    }
+    (raw[0..idx].clone(), raw[idx + 1..raw.len()].clone())
+}
+
+pub fn parse_cli_args(args: Vec<str>, env_transport: Option<str>) -> ParsedCli fails { CliParseError } {
+    let opts = GlobalOpts {}
+    if env_transport is .Some(et) && !et.trim().is_empty() {
+        opts.transport = try { TransportKind.parse(et)? } catch {
+            _ => fail CliParseError.BadArg { detail: "invalid COLAB_BLOOD_TRANSPORT='$et' (expected pure or openssl)" },
+        }
+    }
+    if args.len() == 0 {
+        return ParsedCli { opts, cmd: .Help }
+    }
+
+    // Collect global flags anywhere before/after subcommand while keeping subcommand args intact.
+    let sub_name: Option<str> = .None
+    let sub_args: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return ParsedCli { opts, cmd: .Help }
+        }
+        if (a == "-v" || a == "--version") && sub_name is .None {
+            return ParsedCli { opts, cmd: .Version }
+        }
+        if a.starts_with("--transport=") {
+            let val = a[12..a.len()].clone()
+            opts.transport = try { TransportKind.parse(val)? } catch {
+                _ => fail CliParseError.BadArg { detail: "invalid --transport='$val' (use pure or openssl)" },
+            }
+            i += 1
+            continue
+        }
+        if a == "--transport" {
+            if i + 1 >= args.len() { fail CliParseError.BadArg { detail: "--transport requires a value" } }
+            opts.transport = try { TransportKind.parse(args[i + 1])? } catch {
+                _ => fail CliParseError.BadArg { detail: "invalid --transport '${args[i + 1]}'" },
+            }
+            i += 2
+            continue
+        }
+        if a == "--config-dir" {
+            if i + 1 >= args.len() { fail CliParseError.BadArg { detail: "--config-dir requires a path" } }
+            opts.config_dir = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a.starts_with("--config-dir=") {
+            opts.config_dir = .Some(a[13..a.len()].clone())
+            i += 1
+            continue
+        }
+        if a == "--quota-project" {
+            if i + 1 >= args.len() { fail CliParseError.BadArg { detail: "--quota-project requires a project ID" } }
+            opts.quota_project = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a.starts_with("--quota-project=") {
+            opts.quota_project = .Some(a[16..a.len()].clone())
+            i += 1
+            continue
+        }
+        if a == "-s" || a == "--session" {
+            if i + 1 >= args.len() { fail CliParseError.BadArg { detail: "$a requires a session name" } }
+            opts.session = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a.starts_with("--session=") {
+            opts.session = .Some(a[10..a.len()].clone())
+            i += 1
+            continue
+        }
+        if a == "--json" {
+            opts.json_out = true
+            i += 1
+            continue
+        }
+        if sub_name is .None {
+            sub_name = .Some(a.clone())
+        } else {
+            sub_args.push(a.clone())
+        }
+        i += 1
+    }
+
+    let sub = match sub_name {
+        .Some(s) => s,
+        .None => return ParsedCli { opts, cmd: .Help },
+    }
+
+    if sub == "help" { return ParsedCli { opts, cmd: .Help } }
+    if sub == "version" { return ParsedCli { opts, cmd: .Version } }
+    if sub == "whoami" { return ParsedCli { opts, cmd: .WhoAmI } }
+    if sub == "usage" { return ParsedCli { opts, cmd: .Usage } }
+    if sub == "specs" { return ParsedCli { opts, cmd: .Specs } }
+    if sub == "status" { return ParsedCli { opts, cmd: .Status } }
+
+    if sub == "sessions" {
+        let remote = false
+        for sa in sub_args {
+            if sa == "--remote" || sa == "-r" { remote = true }
+            else { fail CliParseError.BadArg { detail: "unknown option for sessions: $sa" } }
+        }
+        return ParsedCli { opts, cmd: .Sessions { remote } }
+    }
+
+    if sub == "new" {
+        let gpu: Option<str> = .None
+        let tpu: Option<str> = .None
+        let high_mem = false
+        let j: u64 = 0
+        while j < sub_args.len() {
+            let sa = sub_args[j]
+            if sa == "--gpu" {
+                if j + 1 >= sub_args.len() { fail CliParseError.BadArg { detail: "--gpu requires a type (e.g. T4, L4, G4, A100)" } }
+                gpu = .Some(sub_args[j + 1].clone())
+                j += 2
+            } else if sa.starts_with("--gpu=") {
+                gpu = .Some(sa[6..sa.len()].clone())
+                j += 1
+            } else if sa == "--tpu" {
+                if j + 1 >= sub_args.len() { fail CliParseError.BadArg { detail: "--tpu requires a type (e.g. V5E1, V6E1)" } }
+                tpu = .Some(sub_args[j + 1].clone())
+                j += 2
+            } else if sa.starts_with("--tpu=") {
+                tpu = .Some(sa[6..sa.len()].clone())
+                j += 1
+            } else if sa == "--high-mem" || sa == "--high-ram" {
+                high_mem = true
+                j += 1
+            } else {
+                fail CliParseError.BadArg { detail: "unknown option for new: $sa" }
+            }
+        }
+        if gpu is .Some(_) && tpu is .Some(_) {
+            fail CliParseError.BadArg { detail: "cannot combine --gpu and --tpu" }
+        }
+        return ParsedCli { opts, cmd: .New { gpu, tpu, high_mem } }
+    }
+
+    if sub == "stop" {
+        let all = false
+        for sa in sub_args {
+            if sa == "--all" || sa == "-a" { all = true }
+            else { fail CliParseError.BadArg { detail: "unknown option for stop: $sa" } }
+        }
+        return ParsedCli { opts, cmd: .Stop { all } }
+    }
+
+    if sub == "exec" {
+        let timeout_secs: u64 = 0
+        let env_vars: Vec<(str, str)> = []
+        let pos: Vec<str> = []
+        let j: u64 = 0
+        while j < sub_args.len() {
+            let sa = sub_args[j]
+            if sa == "--timeout" {
+                if j + 1 >= sub_args.len() { fail CliParseError.BadArg { detail: "--timeout requires seconds" } }
+                timeout_secs = try { std.num.parse_u64(sub_args[j + 1])? } catch {
+                    _ => fail CliParseError.BadArg { detail: "invalid --timeout '${sub_args[j + 1]}'" },
+                }
+                j += 2
+            } else if sa == "--env" || sa == "-e" {
+                if j + 1 >= sub_args.len() { fail CliParseError.BadArg { detail: "--env requires KEY=VALUE" } }
+                env_vars.push(parse_env_pair(sub_args[j + 1])?)
+                j += 2
+            } else {
+                pos.push(sa.clone())
+                j += 1
+            }
+        }
+        if pos.len() == 0 {
+            fail CliParseError.BadArg { detail: "exec requires a Python code string (or `-` for stdin)" }
+        }
+        let code = std.text.join(pos, " ")
+        return ParsedCli { opts, cmd: .Exec { code, timeout_secs, env_vars } }
+    }
+
+    if sub == "run" {
+        let timeout_secs: u64 = 0
+        let env_vars: Vec<(str, str)> = []
+        let pos: Vec<str> = []
+        let j: u64 = 0
+        while j < sub_args.len() {
+            let sa = sub_args[j]
+            if sa == "--timeout" {
+                if j + 1 >= sub_args.len() { fail CliParseError.BadArg { detail: "--timeout requires seconds" } }
+                timeout_secs = try { std.num.parse_u64(sub_args[j + 1])? } catch {
+                    _ => fail CliParseError.BadArg { detail: "invalid --timeout '${sub_args[j + 1]}'" },
+                }
+                j += 2
+            } else if sa == "--env" || sa == "-e" {
+                if j + 1 >= sub_args.len() { fail CliParseError.BadArg { detail: "--env requires KEY=VALUE" } }
+                env_vars.push(parse_env_pair(sub_args[j + 1])?)
+                j += 2
+            } else {
+                pos.push(sa.clone())
+                j += 1
+            }
+        }
+        if pos.len() != 1 {
+            fail CliParseError.BadArg { detail: "run expects exactly one local script path" }
+        }
+        return ParsedCli { opts, cmd: .Run { script_path: pos[0].clone(), timeout_secs, env_vars } }
+    }
+
+    if sub == "ls" {
+        let remote_path = if sub_args.len() > 0 { sub_args[0].clone() } else { "content" }
+        return ParsedCli { opts, cmd: .Ls { remote_path } }
+    }
+
+    if sub == "download" {
+        if sub_args.len() == 0 || sub_args.len() > 2 {
+            fail CliParseError.BadArg { detail: "download expects <remote_path> [local_path]" }
+        }
+        let local_path: Option<str> = if sub_args.len() == 2 { .Some(sub_args[1].clone()) } else { .None }
+        return ParsedCli { opts, cmd: .Download { remote_path: sub_args[0].clone(), local_path } }
+    }
+
+    if sub == "upload" {
+        if sub_args.len() == 0 || sub_args.len() > 2 {
+            fail CliParseError.BadArg { detail: "upload expects <local_path> [remote_path]" }
+        }
+        let remote_path: Option<str> = if sub_args.len() == 2 { .Some(sub_args[1].clone()) } else { .None }
+        return ParsedCli { opts, cmd: .Upload { local_path: sub_args[0].clone(), remote_path } }
+    }
+
+    if sub == "rm" {
+        if sub_args.len() != 1 {
+            fail CliParseError.BadArg { detail: "rm expects exactly one <remote_path>" }
+        }
+        return ParsedCli { opts, cmd: .Rm { remote_path: sub_args[0].clone() } }
+    }
+
+    if sub == "ssh" {
+        let proxy_mode = false
+        let pubkey: Option<str> = .None
+        let j: u64 = 0
+        while j < sub_args.len() {
+            let sa = sub_args[j]
+            if sa == "--proxy-mode" {
+                proxy_mode = true
+                j += 1
+            } else if sa == "--pubkey" {
+                if j + 1 >= sub_args.len() { fail CliParseError.BadArg { detail: "--pubkey requires a path" } }
+                pubkey = .Some(sub_args[j + 1].clone())
+                j += 2
+            } else {
+                fail CliParseError.BadArg { detail: "unknown option for ssh: $sa" }
+            }
+        }
+        return ParsedCli { opts, cmd: .Ssh { proxy_mode, pubkey } }
+    }
+
+    fail CliParseError.BadArg { detail: "unknown command '$sub' (run with --help)" }
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { _ => () }
+}
+
+priv fn eprintln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn resolve_quota_project(opts: GlobalOpts, settings: Settings) -> Option<str> needs { std.sys.Env } {
+    if opts.quota_project is .Some(q) && !q.is_empty() { return .Some(q.clone()) }
+    if std.sys.Env.var("COLAB_CLI_QUOTA_PROJECT") is .Some(q) && !q.is_empty() { return .Some(q) }
+    settings.quota_project.clone()
+}
+
+priv fn pick_session(config_dir: str, requested: Option<str>) -> Result<SessionState, str> needs { std.sys.Fs } {
+    let map = load_sessions(config_dir)
+    if requested is .Some(name) {
+        if map.lookup(name) is .Some(st) { return .Ok(st) }
+        return .Err("session '$name' not found in $config_dir/sessions.json")
+    }
+    if map.lookup("default") is .Some(st) { return .Ok(st) }
+    let keys = map.keys_view()
+    if keys.len() == 1 {
+        if map.lookup(keys[0]) is .Some(st) { return .Ok(st) }
+    }
+    if keys.len() == 0 {
+        return .Err("no active sessions (run `colab-blood new` first)")
+    }
+    .Err("multiple active sessions exist; specify `-s <name>`")
+}
+
+priv fn basename_of(path: str) -> str {
+    let clean = path.trim()
+    while clean.ends_with("/") && clean.len() > 1 {
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    let parts = clean.split("/")
+    if parts.len() > 0 { parts[parts.len() - 1].clone() } else { clean }
+}
+
+/// Runs a parsed CLI command using whichever `Transport` & `SecretStore` layers are provided.
+pub fn dispatch_cli(parsed: ParsedCli) -> u8
+    needs { Transport, SecretStore, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let opts = parsed.opts
+    let config_dir = resolve_config_dir(opts.config_dir)
+    let settings = load_settings(config_dir)
+    let quota_project = resolve_quota_project(opts, settings)
+
+    match parsed.cmd {
+        .Help => {
+            println(help_text())
+            0u8
+        },
+        .Version => {
+            println("colab-blood $VERSION | transport=${opts.transport.label()}")
+            0u8
+        },
+        .WhoAmI => {
+            let tok = try { get_valid_access_token()? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            let info = try { fetch_whoami(tok)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            if opts.json_out {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("email", info.email)
+                w.field_str("expires_in", info.expires_in)
+                w.field_str("transport", opts.transport.label())
+                w.end_object()
+                println(w.finish())
+            } else {
+                println("Account:   ${info.email}")
+                println("Transport: ${opts.transport.label()}")
+                if !info.expires_in.is_empty() {
+                    println("Token TTL: ${info.expires_in}s")
+                }
+            }
+            0u8
+        },
+        .Usage => {
+            let tok = try { get_valid_access_token()? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            let u = try { fetch_usage(tok)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            if opts.json_out {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_f64("current_balance", u.balance)
+                w.field_f64("consumption_rate_hourly", u.rate_hourly)
+                w.field_i64("active_assignments", u.active_assignments)
+                w.end_object()
+                println(w.finish())
+            } else {
+                println("Current balance:    ${u.balance} compute units")
+                println("Usage rate:         ${u.rate_hourly}/hr")
+                println("Active assignments: ${u.active_assignments}")
+                println("Transport:          ${opts.transport.label()}")
+            }
+            0u8
+        },
+        .Specs => {
+            let tok = try { get_valid_access_token()? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            let specs = try { list_runtime_specs(tok, quota_project)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            if opts.json_out {
+                let w = std.json.Writer.new()
+                w.begin_array()
+                for sp in specs {
+                    w.begin_object()
+                    w.field_str("variant", sp.variant)
+                    w.field_str("accelerator", sp.accelerator)
+                    w.field_str("shape", sp.shape)
+                    w.field_str("name", sp.name)
+                    w.end_object()
+                }
+                w.end_array()
+                println(w.finish())
+            } else {
+                println("Available Colab Public API runtime specs (${specs.len()}):")
+                for sp in specs {
+                    println("  ${sp.variant}  ${sp.accelerator}  ${sp.shape}  ${sp.name}")
+                }
+            }
+            0u8
+        },
+        .Sessions { remote } => {
+            let local = load_sessions(config_dir)
+            let keys = local.keys_view()
+            if !remote {
+                if keys.len() == 0 {
+                    println("No local sessions in $config_dir/sessions.json.")
+                } else {
+                    println("Local sessions (${keys.len()}):")
+                    for k in keys {
+                        if local.get_view(k) is .Some(st) {
+                            let rn = st.runtime_name ?? st.endpoint
+                            println("  ${st.name}  [${st.variant}/${st.accelerator}/${st.machine_shape}]  $rn  ${st.url}")
+                        }
+                    }
+                }
+                return 0u8
+            }
+            let tok = try { get_valid_access_token()? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            let rts = try { list_remote_runtimes(tok, quota_project)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            if rts.len() == 0 {
+                println("No remote runtimes active on Colab Public API.")
+            } else {
+                println("Active remote runtimes (${rts.len()}):")
+                for rt in rts {
+                    println("  ${rt.name}  [${rt.variant}/${rt.accelerator}/${rt.shape}]  ${rt.url}")
+                }
+            }
+            0u8
+        },
+        .Status => {
+            let local = load_sessions(config_dir)
+            let tok = try { get_valid_access_token()? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            let rts = try { list_remote_runtimes(tok, quota_project)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            println("Transport:       ${opts.transport.label()}")
+            println("Config dir:      $config_dir")
+            println("Quota project:   ${quota_project ?? "(none)"}")
+            println("Local sessions:  ${local.len()}")
+            println("Remote runtimes: ${rts.len()}")
+            for rt in rts {
+                println("  - ${rt.name}  [${rt.variant}/${rt.accelerator}/${rt.shape}]  ${rt.url}")
+            }
+            0u8
+        },
+        .New { gpu, tpu, high_mem } => {
+            let sname = opts.session ?? "default"
+            let _ = try { validate_session_name(sname)? } catch {
+                _ => { eprintln("error: invalid session name '$sname'"); return 1u8 }
+            }
+            let existing = load_sessions(config_dir)
+            if existing.lookup(sname) is .Some(old) {
+                let target = old.runtime_name ?? old.endpoint
+                eprintln("error: session '$sname' already exists ($target). Stop it first or choose a new `-s <name>`.")
+                return 1u8
+            }
+            let tok = try { get_valid_access_token()? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            let rt = try { create_remote_runtime(tok, quota_project, gpu, tpu, high_mem)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            let st = SessionState {
+                name: sname.clone(),
+                token: rt.token.clone(),
+                url: rt.url.clone(),
+                endpoint: rt.endpoint.clone(),
+                runtime_name: .Some(rt.name.clone()),
+                token_expires_at: if rt.expire_time.is_empty() { .None } else { .Some(rt.expire_time.clone()) },
+                variant: rt.variant.clone(),
+                accelerator: rt.accelerator.clone(),
+                machine_shape: rt.shape.clone(),
+            }
+            try { upsert_session(config_dir, st)? } catch {
+                err => { eprintln("error: failed to save session state: $err"); return 1u8 }
+            }
+            println("[colab-blood] Session READY: $sname (${rt.variant}/${rt.accelerator}/${rt.shape}) -> ${rt.name}")
+            println("  URL:       ${rt.url}")
+            println("  Transport: ${opts.transport.label()}")
+            0u8
+        },
+        .Stop { all } => {
+            let tok = try { get_valid_access_token()? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            if all {
+                let local = load_sessions(config_dir)
+                let killed_names: Set<str> = Set.new()
+                let keys = local.keys_view()
+                for k in keys {
+                    if local.get_view(k) is .Some(st) {
+                        let _ = try { delete_kernel(st)? } catch { KernelError.ApiError { .. } | KernelError.BadResponse { .. } | KernelError.Timeout { .. } | KernelError.Transport { .. } => () }
+                        let target = st.runtime_name ?? st.endpoint
+                        if !target.is_empty() {
+                            let _ = try { delete_remote_runtime(tok, quota_project, target)? } catch {
+                                err => eprintln("warning: failed to stop $k ($target): ${err.describe()}"),
+                            }
+                            let _ = killed_names.insert(target.clone())
+                        }
+                        let _ = try { delete_session(config_dir, k)? } catch { _ => () }
+                        println("Stopped local session: $k")
+                    }
+                }
+                // Also sweep orphaned remote runtimes not present in local sessions.json (PR #409).
+                let remote_rts = try { list_remote_runtimes(tok, quota_project)? } catch { _ => [] }
+                for rt in remote_rts {
+                    if !killed_names.contains(rt.name) {
+                        let _ = try { delete_remote_runtime(tok, quota_project, rt.name)? } catch {
+                            err => eprintln("warning: failed to stop remote orphan ${rt.name}: ${err.describe()}"),
+                        }
+                        println("Stopped remote orphan runtime: ${rt.name}")
+                    }
+                }
+                return 0u8
+            }
+            let st = match pick_session(config_dir, opts.session) {
+                .Ok(s) => s,
+                .Err(msg) => { eprintln("error: $msg"); return 1u8 }
+            }
+            let _ = try { delete_kernel(st)? } catch { KernelError.ApiError { .. } | KernelError.BadResponse { .. } | KernelError.Timeout { .. } | KernelError.Transport { .. } => () }
+            let target = st.runtime_name ?? st.endpoint
+            if !target.is_empty() {
+                try { delete_remote_runtime(tok, quota_project, target)? } catch {
+                    err => { eprintln("error: ${err.describe()}"); return 1u8 }
+                }
+            }
+            try { delete_session(config_dir, st.name)? } catch {
+                err => { eprintln("error: failed to update sessions.json: $err"); return 1u8 }
+            }
+            println("Stopped session '${st.name}' ($target).")
+            0u8
+        },
+        .Exec { code, timeout_secs, env_vars } => {
+            let st = match pick_session(config_dir, opts.session) {
+                .Ok(s) => s,
+                .Err(msg) => { eprintln("error: $msg"); return 1u8 }
+            }
+            let actual_code = if code == "-" {
+                let raw = try { std.sys.Stdio.read_all_bytes(16_777_216)? } catch {
+                    err => { eprintln("error: stdin read failed: ${err.path}"); return 1u8 }
+                }
+                try { raw.to_str()? } catch {
+                    _ => { eprintln("error: stdin is not valid UTF-8"); return 1u8 }
+                }
+            } else {
+                code
+            }
+            let updated = try { ensure_kernel(mut st)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            if updated {
+                let _ = try { upsert_session(config_dir, st)? } catch { StateError.Io { .. } | StateError.BadSessionName { .. } => () }
+            }
+            let res = try { execute_on_kernel(st, actual_code, env_vars, timeout_secs, true)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            res.exit_code
+        },
+        .Run { script_path, timeout_secs, env_vars } => {
+            let st = match pick_session(config_dir, opts.session) {
+                .Ok(s) => s,
+                .Err(msg) => { eprintln("error: $msg"); return 1u8 }
+            }
+            let code = try { std.sys.Fs.read_text(script_path)? } catch {
+                _ => { eprintln("error: failed to read script '$script_path'"); return 1u8 }
+            }
+            let updated = try { ensure_kernel(mut st)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            if updated {
+                let _ = try { upsert_session(config_dir, st)? } catch { StateError.Io { .. } | StateError.BadSessionName { .. } => () }
+            }
+            let res = try { execute_on_kernel(st, code, env_vars, timeout_secs, true)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            res.exit_code
+        },
+        .Ls { remote_path } => {
+            let st = match pick_session(config_dir, opts.session) {
+                .Ok(s) => s,
+                .Err(msg) => { eprintln("error: $msg"); return 1u8 }
+            }
+            let entries = try { remote_list_dir(st, remote_path)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            for e in entries {
+                let sz_str = match e.size {
+                    .Some(n) => "${n}B",
+                    .None => "-",
+                }
+                println("  ${e.kind}  $sz_str  ${e.name}")
+            }
+            0u8
+        },
+        .Download { remote_path, local_path } => {
+            let st = match pick_session(config_dir, opts.session) {
+                .Ok(s) => s,
+                .Err(msg) => { eprintln("error: $msg"); return 1u8 }
+            }
+            let dest = local_path ?? basename_of(remote_path)
+            let stats = try { remote_download_file(st, remote_path, dest)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            println("Downloaded $remote_path -> $dest (${stats.bytes_written} bytes, sha256=${stats.sha256_hex})")
+            0u8
+        },
+        .Upload { local_path, remote_path } => {
+            let st = match pick_session(config_dir, opts.session) {
+                .Ok(s) => s,
+                .Err(msg) => { eprintln("error: $msg"); return 1u8 }
+            }
+            let target = remote_path ?? basename_of(local_path)
+            let bytes = try { remote_upload_file(st, local_path, target)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            println("Uploaded $local_path -> $target ($bytes bytes)")
+            0u8
+        },
+        .Rm { remote_path } => {
+            let st = match pick_session(config_dir, opts.session) {
+                .Ok(s) => s,
+                .Err(msg) => { eprintln("error: $msg"); return 1u8 }
+            }
+            try { remote_rm(st, remote_path)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            println("Removed $remote_path")
+            0u8
+        },
+        .Ssh { proxy_mode, pubkey } => {
+            let st = match pick_session(config_dir, opts.session) {
+                .Ok(s) => s,
+                .Err(msg) => { eprintln("error: $msg"); return 1u8 }
+            }
+            let pk = try { load_ssh_pubkey(pubkey)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            if !proxy_mode {
+                eprintln("Use with OpenSSH ProxyCommand: ssh -o ProxyCommand=\"colab-blood ssh -s ${st.name} --proxy-mode\" root@colab")
+                return 0u8
+            }
+            try { run_ssh_proxy(st, pk)? } catch {
+                err => { eprintln("error: ${err.describe()}"); return 1u8 }
+            }
+            0u8
+        },
+    }
+}

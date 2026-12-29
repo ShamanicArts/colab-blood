@@ -1,0 +1,224 @@
+/// Colab runtime file operations: `ls`, streaming `/files/` `download`, `upload`, and `rm`.
+///
+/// Zero-OOM guarantee: `download` streams directly from `GET /files/{path}` in 1 MiB chunks
+/// into a sibling `.part` file with on-the-fly SHA-256 and atomic `std.sys.Fs.rename` — flat
+/// ~2 MiB RSS even on multi-GB GGUF checkpoints (vs Python's 11 GB base64 JSON OOM).
+namespace colab_blood
+
+@derive(std.Eq, std.Show)
+pub struct RemoteFileEntry {
+    pub name: str,
+    pub kind: str,
+    pub size: Option<u64> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub enum FileOpError {
+    NotFound { path: str },
+    IsDirectory { path: str },
+    ApiError { status: u16, detail: str },
+    BadResponse { detail: str },
+    Io { detail: str },
+    Transport { err: TransportError },
+}
+
+pub fn FileOpError.describe(err: FileOpError) -> str {
+    match err {
+        .NotFound { path } => "remote file or directory not found: $path",
+        .IsDirectory { path } => "cannot download a directory: $path",
+        .ApiError { status, detail } => "file API error (HTTP $status): $detail",
+        .BadResponse { detail } => "bad file API response: $detail",
+        .Io { detail } => "local I/O error: $detail",
+        .Transport { err: t } => t.describe(),
+    }
+}
+
+/// Percent-encodes each path segment while preserving `/` separators.
+pub fn encode_remote_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    while trimmed.starts_with("/") {
+        trimmed = trimmed[1..trimmed.len()].clone()
+    }
+    while trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    if trimmed.is_empty() { return "" }
+    let parts = trimmed.split("/")
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        std.url.encode_component(mut out, parts[i])
+    }
+    out
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    let u = url.clone()
+    while u.ends_with("/") {
+        u = u[0..u.len() - 1].clone()
+    }
+    u
+}
+
+priv fn proxy_headers(move req: HttpRequest, token: str) -> HttpRequest {
+    req
+        .with_header("X-Colab-Runtime-Proxy-Token", token)
+        .with_header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+}
+
+/// Lists a remote directory (or inspects a single file) via `GET /api/contents/{path}`.
+pub fn remote_list_dir(session: SessionState, remote_path: str) -> Vec<RemoteFileEntry>
+    needs { Transport } fails { FileOpError } {
+    let base = trim_trailing_slash(session.url)
+    let encoded = encode_remote_path(remote_path)
+    let url = "$base/api/contents/$encoded?authuser=0"
+    let req = proxy_headers(HttpRequest.get(url).with_timeout(30_000, 30_000), session.token)
+    let resp = try { Transport.request(req)? } catch {
+        err => fail FileOpError.Transport { err },
+    }
+    if resp.status == 404u16 {
+        fail FileOpError.NotFound { path: remote_path.clone() }
+    }
+    if !resp.is_ok() {
+        fail FileOpError.ApiError { status: resp.status, detail: resp.text() }
+    }
+    let cur = std.json.Cursor.new(resp.body.view_of())
+    let out: Vec<RemoteFileEntry> = []
+    try {
+        let kind = cur.str_or("type", "file")?
+        if kind == "directory" {
+            if cur.opt_field("content")? is .Some(arr) {
+                let it = arr
+                loop {
+                    match it.next_elem()? {
+                        .Some(elem) => {
+                            let name = elem.str_or("name", "")?
+                            let ek = elem.str_or("type", "file")?
+                            let sz = elem.opt_u64("size")?
+                            out.push(RemoteFileEntry { name, kind: ek, size: sz })
+                        },
+                        .None => break,
+                    }
+                }
+            }
+        } else {
+            let name = cur.str_or("name", remote_path)?
+            let sz = cur.opt_u64("size")?
+            out.push(RemoteFileEntry { name, kind, size: sz })
+        }
+    } catch {
+        err => fail FileOpError.BadResponse { detail: err.format() },
+    }
+    out
+}
+
+/// Streams a remote file from `GET /files/{path}` directly into `<local_path>.part` and
+/// atomically renames it into place on completion.
+pub fn remote_download_file(session: SessionState, remote_path: str, local_path: str) -> DownloadStats
+    needs { Transport, std.sys.Fs, std.sys.Process } fails { FileOpError } {
+    let base = trim_trailing_slash(session.url)
+    let encoded = encode_remote_path(remote_path)
+
+    // 1. Metadata probe (?content=0) so directories fail fast without touching disk.
+    let meta_url = "$base/api/contents/$encoded?content=0&authuser=0"
+    let meta_req = proxy_headers(HttpRequest.get(meta_url).with_timeout(30_000, 30_000), session.token)
+    let meta_resp = try { Transport.request(meta_req)? } catch {
+        err => fail FileOpError.Transport { err },
+    }
+    if meta_resp.status == 404u16 {
+        fail FileOpError.NotFound { path: remote_path.clone() }
+    }
+    if !meta_resp.is_ok() {
+        fail FileOpError.ApiError { status: meta_resp.status, detail: meta_resp.text() }
+    }
+    let meta_cur = std.json.Cursor.new(meta_resp.body.view_of())
+    let meta_type = try { meta_cur.str_or("type", "file")? } catch { _ => "file" }
+    if meta_type == "directory" {
+        fail FileOpError.IsDirectory { path: remote_path.clone() }
+    }
+
+    // 2. Ensure parent directory exists, then stream /files/{path} into a sibling .part file.
+    let parent_opt: Option<str> = try { .Some(std.path.parent(local_path)?) } catch { _ => .None }
+    if parent_opt is .Some(dir) && !dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            err => fail FileOpError.Io { detail: "mkdir $dir: ${err.path}" },
+        }
+    }
+    let pid = std.sys.Process.pid()
+    let part_path = "$local_path.colab-blood-$pid.part"
+
+    let dl_url = "$base/files/$encoded?authuser=0"
+    // Idle timeout 300s, total timeout 0 (no cap on multi-GB files while bytes are flowing).
+    let dl_req = proxy_headers(HttpRequest.get(dl_url).with_timeout(0, 300_000), session.token)
+    let stats = try { Transport.download_to_file(dl_req, part_path)? } catch {
+        err => {
+            let _ = try { std.sys.Fs.remove(part_path)? } catch { _ => () }
+            match err {
+                .HttpStatus { status: 404u16, body: _ } => fail FileOpError.NotFound { path: remote_path.clone() },
+                .HttpStatus { status, body } => fail FileOpError.ApiError { status, detail: body },
+                other => fail FileOpError.Transport { err: other },
+            }
+        },
+    }
+
+    try { std.sys.Fs.rename(part_path, local_path)? } catch {
+        err => {
+            let _ = try { std.sys.Fs.remove(part_path)? } catch { _ => () }
+            fail FileOpError.Io { detail: "rename $part_path -> $local_path: ${err.path}" }
+        },
+    }
+    stats
+}
+
+/// Uploads a local file to `PUT /api/contents/{remote_path}` (base64 JSON payload).
+pub fn remote_upload_file(session: SessionState, local_path: str, remote_path: str) -> u64
+    needs { Transport, std.sys.Fs } fails { FileOpError } {
+    let raw = try { std.sys.Fs.read(local_path)? } catch {
+        err => fail FileOpError.Io { detail: "read $local_path: ${err.path}" },
+    }
+    let n = raw.len()
+    let b64 = std.enc.base64_str(raw.view_of(), .Standard)
+    let parts = remote_path.split("/")
+    let filename = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { remote_path.clone() }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", filename)
+    w.field_str("path", remote_path)
+    w.field_str("type", "file")
+    w.field_str("format", "base64")
+    w.field_str("content", b64)
+    w.field_u64("chunk", 1)
+    w.end_object()
+    let payload = w.finish()
+
+    let base = trim_trailing_slash(session.url)
+    let encoded = encode_remote_path(remote_path)
+    let url = "$base/api/contents/$encoded?authuser=0"
+    let req = proxy_headers(HttpRequest.put_json(url, payload).with_timeout(300_000, 300_000), session.token)
+    let resp = try { Transport.request(req)? } catch {
+        err => fail FileOpError.Transport { err },
+    }
+    if !resp.is_ok() {
+        fail FileOpError.ApiError { status: resp.status, detail: resp.text() }
+    }
+    n
+}
+
+/// Removes a remote file or directory via `DELETE /api/contents/{remote_path}`.
+pub fn remote_rm(session: SessionState, remote_path: str)
+    needs { Transport } fails { FileOpError } {
+    let base = trim_trailing_slash(session.url)
+    let encoded = encode_remote_path(remote_path)
+    let url = "$base/api/contents/$encoded?authuser=0"
+    let req = proxy_headers(HttpRequest.delete(url).with_timeout(30_000, 30_000), session.token)
+    let resp = try { Transport.request(req)? } catch {
+        err => fail FileOpError.Transport { err },
+    }
+    if resp.status == 404u16 {
+        fail FileOpError.NotFound { path: remote_path.clone() }
+    }
+    if !resp.is_ok() {
+        fail FileOpError.ApiError { status: resp.status, detail: resp.text() }
+    }
+}

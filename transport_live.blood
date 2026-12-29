@@ -1,0 +1,624 @@
+/// Unified live `Transport` layer built on `http.HttpStream` + `http.WsClient` over `service http.Tls`.
+///
+/// Works identically on BOTH TLS backends:
+/// - Option B (pure Blood): `provide { http.tls.Live, Transport.Live }`
+/// - Option A (OpenSSL 3.0+): `provide { tls.openssl.Sys, tls.openssl.Live, OpenSslHttpTls, Transport.Live }`
+namespace colab_blood
+
+priv const DOWNLOAD_CHUNK_BYTES: u64 = 1_048_576
+priv const WS_READ_BYTES: u64 = 16_384
+
+priv struct LiveWsConn {
+    tls_stream: http.TlsStream,
+    client: http.WsClient,
+    pending: Vec<http.WsEvent>,
+    closed: bool,
+}
+
+priv const WS_BOX_KEY: std.hot.BoxKey<LiveWsConn> = std.hot.box_key<LiveWsConn>()
+
+@derive(Copy)
+priv struct WsSlot {
+    active: bool,
+    box_raw: u64,
+}
+
+priv struct WsTable {
+    slots: Vec<WsSlot>,
+}
+
+priv fn map_client_err(err: http.ClientError) -> TransportError {
+    match err {
+        .Request { method: _, url: _, kind } => match kind {
+            .InvalidUrl { detail } => .InvalidUrl { detail: detail.clone() },
+            .Dns { host, detail } => .Dns { host: host.clone(), detail: detail.clone() },
+            .Tls { kind: _, detail } => .Tls { detail: detail.clone() },
+            .Timeout { phase: _ } => .Timeout { detail: "HTTP request timed out" },
+            .Connect { detail } => .Network { detail: detail.clone() },
+            .Transport { detail } => .Network { detail: detail.clone() },
+            .BodyRead { detail } => .Network { detail: detail.clone() },
+            .Insecure => .Tls { detail: "cleartext HTTP refused" },
+            .PrivateAddress { host, addr } => .Network { detail: "private address refused: $host ($addr)" },
+            .Cancelled => .Closed { detail: "request cancelled" },
+            _ => .Network { detail: err.describe() },
+        },
+        .Response { method: _, url: _, status, headers: _, body, kind: _ } =>
+            .HttpStatus { status, body: std.text.from_utf8_lossy(body.view_of()) },
+    }
+}
+
+priv fn build_http_request(req: HttpRequest) -> http.ClientRequest fails { TransportError } {
+    let m: http.Method = match req.method {
+        .Get => .Get,
+        .Post => .Post,
+        .Put => .Put,
+        .Delete => .Delete,
+    }
+    let creq = http.ClientRequest.new(m, req.url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 15_000,
+            headers_ms: 30_000,
+            total_ms: req.timeout_ms,
+            idle_ms: req.idle_timeout_ms,
+        })
+    // Disable transparent gzip so Google APIs and /files/ stream exact bytes cleanly.
+    creq = try { creq.with_header("Accept-Encoding", "identity")? } catch {
+        _ => fail TransportError.InvalidUrl { detail: "failed to set Accept-Encoding" },
+    }
+    for h in req.headers {
+        let (k, v) = h
+        creq = try { creq.with_header(k, v)? } catch {
+            _ => fail TransportError.InvalidUrl { detail: "invalid header: $k" },
+        }
+    }
+    if req.body.len() > 0 {
+        creq = creq.with_bytes_body(req.body.clone())
+    }
+    creq
+}
+
+priv fn collect_headers(hdrs: http.ClientHeaders) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in hdrs.entries() {
+        let val = std.text.from_utf8_lossy(entry.value.view_of())
+        out.push((entry.name.clone(), val))
+    }
+    out
+}
+
+priv fn random_bytes_arr4() -> [u8; 4] needs { std.sys.Random } fails { TransportError } {
+    let raw = try { std.sys.Random.bytes(4)? } catch {
+        err => fail TransportError.Io { detail: "random mask failed (errno ${err.code})" },
+    }
+    if raw.len() < 4 {
+        fail TransportError.Io { detail: "short random mask" }
+    }
+    [raw[0], raw[1], raw[2], raw[3]]
+}
+
+priv fn random_bytes_arr16() -> [u8; 16] needs { std.sys.Random } fails { TransportError } {
+    let raw = try { std.sys.Random.bytes(16)? } catch {
+        err => fail TransportError.Io { detail: "random nonce failed (errno ${err.code})" },
+    }
+    if raw.len() < 16 {
+        fail TransportError.Io { detail: "short random nonce" }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 { out[i] = raw[i] }
+    out
+}
+
+priv fn ws_tls_write_all(s: http.TlsStream, data: [u8], deadline_ns: u64)
+    needs { http.Tls, std.sys.Clock } fails { TransportError } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail TransportError.Timeout { detail: "WebSocket write timed out" }
+        }
+        let rem_ns = deadline_ns - now
+        let slice_len = data.len() - sent
+        let chunk: Vec<u8> = Vec.with_capacity(slice_len)
+        for i in sent..data.len() { chunk.push(data[i]) }
+        let wrote = try {
+            http.Tls.write_some_within(s, chunk.view_of(), .Some(rem_ns))?
+        } catch {
+            err => fail map_client_err(err),
+        }
+        match wrote {
+            .Some(n) => {
+                if n == 0 {
+                    // Flush remaining ciphertext
+                    let flushed = try {
+                        http.Tls.write_some_within(s, [], .Some(rem_ns))?
+                    } catch {
+                        err => fail map_client_err(err),
+                    }
+                    if flushed is .None {
+                        fail TransportError.Timeout { detail: "WebSocket write flush timed out" }
+                    }
+                } else {
+                    sent += n
+                }
+            },
+            .None => fail TransportError.Timeout { detail: "WebSocket write timed out" },
+        }
+    }
+    // Ensure queued ciphertext is flushed out to the socket.
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail TransportError.Timeout { detail: "WebSocket flush timed out" }
+        }
+        let flushed = try {
+            http.Tls.write_some_within(s, [], .Some(deadline_ns - now))?
+        } catch {
+            err => fail map_client_err(err),
+        }
+        if flushed is .Some(_) { break }
+    }
+}
+
+priv fn ws_flush_client_tx(mut conn: LiveWsConn, deadline_ns: u64)
+    needs { http.Tls, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    while conn.client.has_pending_reply() {
+        let mask = random_bytes_arr4()?
+        let _ = conn.client.encode_next_reply(mask)
+    }
+    while conn.client.has_tx() {
+        let view = conn.client.tx_view()
+        let n = view.len()
+        ws_tls_write_all(conn.tls_stream, view, deadline_ns)?
+        conn.client.consume_tx(n)
+    }
+}
+
+priv fn dial_tcp_host(host: str, port: u16, timeout_ms: u64) -> std.os.Fd
+    needs { http.HostLookup, std.sys.Net } fails { TransportError } {
+    let addrs = try { http.HostLookup.resolve(host)? } catch {
+        err => {
+            let d: str = ""
+            err.show(mut d)
+            fail TransportError.Dns { host: host.clone(), detail: d }
+        },
+    }
+    if addrs.len() == 0 {
+        fail TransportError.Dns { host: host.clone(), detail: "no IP addresses returned" }
+    }
+    let timeout_ts = std.os.Timespec {
+        sec: (timeout_ms / 1000).to_i64(),
+        nsec: ((timeout_ms % 1000) * 1_000_000).to_i64(),
+    }
+    let last_err: str = "connect failed"
+    // Try IPv4 first, then IPv6, matching http.HttpStream policy.
+    for addr_str in addrs {
+        if addr_str.contains(":") { continue }
+        let sock_addr_res: Option<std.sys.SocketAddr> = try {
+            .Some(std.sys.SocketAddr.parse_ip(addr_str, port)?)
+        } catch { _ => .None }
+        if sock_addr_res is .Some(sa) {
+            let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+                .Ok(std.sys.Net.connect(sa, .Some(timeout_ts))?)
+            } catch { err => .Err(err) }
+            match move fd_res {
+                .Ok(fd) => return fd,
+                .Err(err) => { last_err = err.path.clone() },
+            }
+        }
+    }
+    for addr_str in addrs {
+        if !addr_str.contains(":") { continue }
+        let sock_addr_res: Option<std.sys.SocketAddr> = try {
+            .Some(std.sys.SocketAddr.parse_ip(addr_str, port)?)
+        } catch { _ => .None }
+        if sock_addr_res is .Some(sa) {
+            let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+                .Ok(std.sys.Net.connect(sa, .Some(timeout_ts))?)
+            } catch { err => .Err(err) }
+            match move fd_res {
+                .Ok(fd) => return fd,
+                .Err(err) => { last_err = err.path.clone() },
+            }
+        }
+    }
+    fail TransportError.Network { detail: "could not connect to $host:$port ($last_err)" }
+}
+
+priv fn ws_reverse_append(move batch: Vec<http.WsEvent>, mut dst: Vec<http.WsEvent>) {
+    while batch.len() > 0 {
+        let popped: Option<http.WsEvent> = try { .Some(batch.pop()?) } catch { _ => .None }
+        if popped is .Some(ev) { dst.push(move ev) }
+    }
+}
+
+priv fn ws_deadline_ns(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let add = timeout_ms * 1_000_000
+    if std.u64.MAX - now <= add { std.u64.MAX } else { now + add }
+}
+
+priv fn new_ws_table() -> std.sync.Shared<std.sync.Mutex<WsTable>> {
+    std.sync.Shared.new_mutex<WsTable>(WsTable { slots: [] })
+}
+
+/// Live `Transport` layer executing all HTTP REST, streaming `/files/` downloads, and `wss://`
+/// WebSockets over whichever `http.Tls` provider is in scope (Pure Blood OR OpenSSL 3.0+).
+pub layer colab_blood.Transport.Live: Transport
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let ws_table: std.sync.Shared<std.sync.Mutex<WsTable>> = new_ws_table()
+
+    fn request(req: HttpRequest) -> HttpResponse fails { TransportError } {
+        let creq = build_http_request(req)?
+        let cfg = http.StreamConfig.default()
+        let stream = try { http.HttpStream.open(creq, cfg)? } catch {
+            err => fail map_client_err(err),
+        }
+        let status = stream.status()
+        let headers = collect_headers(stream.headers())
+        let body_res: Result<Vec<u8>, http.ClientError> = try {
+            .Ok(stream.read_all_bytes()?)
+        } catch {
+            err => .Err(err),
+        }
+        http.HttpStream.close(move stream)
+        let body = match move body_res {
+            .Ok(b) => b,
+            .Err(err) => fail map_client_err(err),
+        }
+        HttpResponse { status, headers, body }
+    }
+
+    fn download_to_file(req: HttpRequest, dest_part_path: str) -> DownloadStats fails { TransportError } {
+        let creq = build_http_request(req)?
+        let cfg = http.StreamConfig {
+            allow_http: false,
+            allow_private_ips: false,
+            read_chunk_bytes: DOWNLOAD_CHUNK_BYTES,
+            max_head_bytes: http.MAX_REPLY_HEAD,
+            max_body_bytes: .None,
+        }
+        let stream = try { http.HttpStream.open(creq, cfg)? } catch {
+            err => fail map_client_err(err),
+        }
+        let status = stream.status()
+        if status < 200u16 || status >= 300u16 {
+            let err_body = try { stream.read_all_text()? } catch { _ => "" }
+            http.HttpStream.close(move stream)
+            fail TransportError.HttpStatus { status, body: err_body }
+        }
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open(dest_part_path, .Truncate)?)
+        } catch { err => .Err(err) }
+        let fd = match move fd_res {
+            .Ok(f) => f,
+            .Err(err) => {
+                http.HttpStream.close(move stream)
+                fail TransportError.Io { detail: "cannot open $dest_part_path: ${err.path}" }
+            },
+        }
+        let hasher = std.crypto.Sha256.new()
+        let total_written: u64 = 0
+        let loop_res: Result<(), TransportError> = try {
+            loop {
+                let chunk_opt = try { stream.next_chunk()? } catch {
+                    err => fail map_client_err(err),
+                }
+                match move chunk_opt {
+                    .Some(chunk) => {
+                        if chunk.len() > 0 {
+                            try { std.sys.Fs.write_all(fd, chunk.view_of())? } catch {
+                                err => fail TransportError.Io { detail: "write failed on $dest_part_path: ${err.path}" },
+                            }
+                            hasher.update(chunk.view_of())
+                            total_written += chunk.len()
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        http.HttpStream.close(move stream)
+        let close_ok = try {
+            std.sys.Fs.close(move fd)?
+            true
+        } catch { _ => false }
+        match move loop_res {
+            .Ok(()) => {
+                if !close_ok {
+                    fail TransportError.Io { detail: "failed to close $dest_part_path" }
+                }
+                let digest = hasher.finish()
+                DownloadStats {
+                    status,
+                    bytes_written: total_written,
+                    sha256_hex: std.enc.hex_32(digest),
+                }
+            },
+            .Err(err) => {
+                let _ = try { std.sys.Fs.remove(dest_part_path)? } catch { _ => () }
+                fail err
+            },
+        }
+    }
+
+    fn ws_open(url: str, headers: Vec<(str, str)>, connect_timeout_ms: u64) -> WsHandle fails { TransportError } {
+        let parsed = try { http.ws_parse_url(url)? } catch {
+            err => {
+                let d: str = ""
+                err.show(mut d)
+                fail TransportError.InvalidUrl { detail: d }
+            },
+        }
+        if !(parsed.scheme is .Https) {
+            fail TransportError.Tls { detail: "only wss:// is permitted" }
+        }
+        let port: u16 = if parsed.port == 0u16 { 443u16 } else { parsed.port }
+        let host_hdr = if port == 443u16 {
+            parsed.host.clone()
+        } else {
+            "${parsed.host}:$port"
+        }
+        let nonce = random_bytes_arr16()?
+        let ws_cfg = http.WsClientConfig {
+            max_frame_bytes: 16_777_216,
+            max_message_bytes: 33_554_432,
+            max_header_bytes: 16_384,
+            auto_pong: true,
+        }
+        let client = try {
+            http.WsClient.connect(host_hdr, parsed.target, nonce, headers.view_of(), .None, ws_cfg)?
+        } catch {
+            err => {
+                let d: str = ""
+                err.show(mut d)
+                fail TransportError.WsProtocol { detail: d }
+            },
+        }
+        let fd = dial_tcp_host(parsed.host, port, connect_timeout_ms)?
+        let raw_fd: u64 = std.os.into_raw(move fd).to_u64()
+        let tls_cfg = http.TlsConnectConfig {
+            server_name: parsed.host.clone(),
+            alpn_h2: false,
+            timeout_ms: connect_timeout_ms,
+        }
+        let opened_res: Result<http.TlsOpened, http.ClientError> = try {
+            .Ok(http.Tls.connect(raw_fd, tls_cfg)?)
+        } catch { err => .Err(err) }
+        let tls_stream = match move opened_res {
+            .Ok(http.TlsOpened { stream, alpn: _ }) => stream,
+            .Err(err) => {
+                let back_fd = std.os.from_raw(raw_fd.to_i32())
+                std.sys.Net.close_quiet(move back_fd)
+                fail map_client_err(err)
+            },
+        }
+        let conn = LiveWsConn {
+            tls_stream,
+            client,
+            pending: [],
+            closed: false,
+        }
+        let deadline = ws_deadline_ns(connect_timeout_ms)
+        let hs_res: Result<(), TransportError> = try {
+            ws_flush_client_tx(mut conn, deadline)?
+            let batch: Vec<http.WsEvent> = []
+            loop {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    fail TransportError.Timeout { detail: "WebSocket 101 handshake timed out" }
+                }
+                let got = try {
+                    http.Tls.read_within(conn.tls_stream, WS_READ_BYTES, .Some(deadline - now))?
+                } catch {
+                    err => fail map_client_err(err),
+                }
+                match move got {
+                    .None => fail TransportError.Timeout { detail: "WebSocket 101 handshake timed out" },
+                    .Some(bytes) => {
+                        if bytes.len() == 0 {
+                            fail TransportError.Closed { detail: "EOF during WebSocket 101 handshake" }
+                        }
+                        try { conn.client.receive(bytes.view_of(), mut batch)? } catch {
+                            err => {
+                                let d: str = ""
+                                err.show(mut d)
+                                fail TransportError.WsProtocol { detail: d }
+                            },
+                        }
+                        ws_flush_client_tx(mut conn, deadline)?
+                        if batch.len() > 0 { break }
+                    },
+                }
+            }
+            ws_reverse_append(move batch, mut conn.pending)
+            let first: Option<http.WsEvent> = try { .Some(conn.pending.pop()?) } catch { _ => .None }
+            match move first {
+                .Some(.Opened { protocol: _ }) => .Ok(()),
+                _ => fail TransportError.WsProtocol { detail: "WebSocket upgrade did not open" },
+            }
+        } catch {
+            err => .Err(err),
+        }
+        match move hs_res {
+            .Ok(()) => {
+                let box_raw = match std.hot.try_box_new_shared_with_key<LiveWsConn>(move conn, WS_BOX_KEY) {
+                    .Ok(r) => r,
+                    .Err(back) => {
+                        let LiveWsConn { tls_stream: ts, .. } = move back
+                        http.Tls.close(move ts)
+                        fail TransportError.Io { detail: "WebSocket slot table full" }
+                    },
+                }
+                let id: u64 = std.sync.Shared.with_mutex(ws_table, { mut t =>
+                    let idx = t.slots.len()
+                    t.slots.push(WsSlot { active: true, box_raw })
+                    idx + 1
+                })
+                WsHandle { id }
+            },
+            .Err(err) => {
+                let LiveWsConn { tls_stream: ts, .. } = move conn
+                http.Tls.close(move ts)
+                fail err
+            },
+        }
+    }
+
+    fn ws_send_text(h: WsHandle, text: str, timeout_ms: u64) fails { TransportError } {
+        let box_raw: u64 = std.sync.Shared.with_mutex(ws_table, { t =>
+            if h.id == 0 || h.id > t.slots.len() { 0 }
+            else if !t.slots[h.id - 1].active { 0 }
+            else { t.slots[h.id - 1].box_raw }
+        })
+        if box_raw == 0 { fail TransportError.Closed { detail: "WebSocket handle closed" } }
+        let (lease, conn) = match std.hot.try_box_ticket<LiveWsConn>(box_raw, WS_BOX_KEY) {
+            .Claimed(tk) => std.hot.box_open<LiveWsConn>(move tk),
+            .Busy => fail TransportError.Closed { detail: "WebSocket handle busy" },
+            .Invalid => fail TransportError.Closed { detail: "WebSocket handle invalid" },
+        }
+        let res: Result<(), TransportError> = try {
+            let mask = random_bytes_arr4()?
+            try { conn.client.send_text(text, mask)? } catch {
+                err => {
+                    let d: str = ""
+                    err.show(mut d)
+                    fail TransportError.WsProtocol { detail: d }
+                },
+            }
+            ws_flush_client_tx(mut conn, ws_deadline_ns(timeout_ms))?
+            .Ok(())
+        } catch { err => .Err(err) }
+        std.hot.box_restore(move lease, move conn)
+        if res is .Err(err) { fail err }
+    }
+
+    fn ws_send_binary(h: WsHandle, data: [u8], timeout_ms: u64) fails { TransportError } {
+        let box_raw: u64 = std.sync.Shared.with_mutex(ws_table, { t =>
+            if h.id == 0 || h.id > t.slots.len() { 0 }
+            else if !t.slots[h.id - 1].active { 0 }
+            else { t.slots[h.id - 1].box_raw }
+        })
+        if box_raw == 0 { fail TransportError.Closed { detail: "WebSocket handle closed" } }
+        let (lease, conn) = match std.hot.try_box_ticket<LiveWsConn>(box_raw, WS_BOX_KEY) {
+            .Claimed(tk) => std.hot.box_open<LiveWsConn>(move tk),
+            .Busy => fail TransportError.Closed { detail: "WebSocket handle busy" },
+            .Invalid => fail TransportError.Closed { detail: "WebSocket handle invalid" },
+        }
+        let res: Result<(), TransportError> = try {
+            let mask = random_bytes_arr4()?
+            try { conn.client.send_binary(data, mask)? } catch {
+                err => {
+                    let d: str = ""
+                    err.show(mut d)
+                    fail TransportError.WsProtocol { detail: d }
+                },
+            }
+            ws_flush_client_tx(mut conn, ws_deadline_ns(timeout_ms))?
+            .Ok(())
+        } catch { err => .Err(err) }
+        std.hot.box_restore(move lease, move conn)
+        if res is .Err(err) { fail err }
+    }
+
+    fn ws_recv(h: WsHandle, timeout_ms: u64) -> WsFrame fails { TransportError } {
+        let box_raw: u64 = std.sync.Shared.with_mutex(ws_table, { t =>
+            if h.id == 0 || h.id > t.slots.len() { 0 }
+            else if !t.slots[h.id - 1].active { 0 }
+            else { t.slots[h.id - 1].box_raw }
+        })
+        if box_raw == 0 { fail TransportError.Closed { detail: "WebSocket handle closed" } }
+        let (lease, conn) = match std.hot.try_box_ticket<LiveWsConn>(box_raw, WS_BOX_KEY) {
+            .Claimed(tk) => std.hot.box_open<LiveWsConn>(move tk),
+            .Busy => fail TransportError.Closed { detail: "WebSocket handle busy" },
+            .Invalid => fail TransportError.Closed { detail: "WebSocket handle invalid" },
+        }
+        let deadline = ws_deadline_ns(timeout_ms)
+        let res: Result<WsFrame, TransportError> = try {
+            loop {
+                if conn.pending.len() > 0 {
+                    let ev_opt: Option<http.WsEvent> = try { .Some(conn.pending.pop()?) } catch { _ => .None }
+                    match move ev_opt {
+                        .Some(.Message(.Text(s))) => break .Ok(.Text(s)),
+                        .Some(.Message(.Binary(b))) => break .Ok(.Binary(b)),
+                        .Some(.Closed(cls)) => {
+                            conn.closed = true
+                            match cls {
+                                .Clean(.Status { code, reason }) => break .Ok(.Closed { code, reason }),
+                                .Clean(.NoStatus) => break .Ok(.Closed { code: 1005u16, reason: "" }),
+                                .Abnormal => break .Ok(.Closed { code: 1006u16, reason: "abnormal EOF" }),
+                            }
+                        },
+                        .Some(_) => continue,
+                        .None => (),
+                    }
+                }
+                if conn.closed || (conn.client.phase() is .Closed) {
+                    break .Ok(.Closed { code: 1000u16, reason: "" })
+                }
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    break .Ok(.Timeout)
+                }
+                let got = try {
+                    http.Tls.read_within(conn.tls_stream, WS_READ_BYTES, .Some(deadline - now))?
+                } catch {
+                    err => fail map_client_err(err),
+                }
+                let batch: Vec<http.WsEvent> = []
+                match move got {
+                    .None => break .Ok(.Timeout),
+                    .Some(bytes) => {
+                        if bytes.len() == 0 {
+                            conn.client.on_eof(mut batch)
+                        } else {
+                            try { conn.client.receive(bytes.view_of(), mut batch)? } catch {
+                                err => {
+                                    let d: str = ""
+                                    err.show(mut d)
+                                    fail TransportError.WsProtocol { detail: d }
+                                },
+                            }
+                            let reply_dl = ws_deadline_ns(5_000)
+                            ws_flush_client_tx(mut conn, reply_dl)?
+                        }
+                    },
+                }
+                ws_reverse_append(move batch, mut conn.pending)
+            }
+        } catch { err => .Err(err) }
+        std.hot.box_restore(move lease, move conn)
+        match move res {
+            .Ok(frame) => frame,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn ws_close(h: WsHandle) {
+        let box_raw: u64 = std.sync.Shared.with_mutex(ws_table, { mut t =>
+            if h.id == 0 || h.id > t.slots.len() { 0 }
+            else if !t.slots[h.id - 1].active { 0 }
+            else {
+                t.slots[h.id - 1].active = false
+                let r = t.slots[h.id - 1].box_raw
+                t.slots[h.id - 1].box_raw = 0
+                r
+            }
+        })
+        if box_raw != 0 {
+            if std.hot.try_box_into_inner<LiveWsConn>(box_raw) is .Some(conn) {
+                let _ = try {
+                    if conn.client.phase() is .Open {
+                        let mask = random_bytes_arr4()?
+                        let _ = try { conn.client.close(http.WsClose.normal(), mask)? } catch { _ => () }
+                        let _ = try { ws_flush_client_tx(mut conn, ws_deadline_ns(1_000))? } catch { _ => () }
+                    }
+                } catch { _ => () }
+                let LiveWsConn { tls_stream, .. } = move conn
+                http.Tls.close(move tls_stream)
+            }
+        }
+    }
+}

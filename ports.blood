@@ -1,0 +1,223 @@
+/// Ports (service interfaces) and transport/secret domain types for `colab_blood`.
+///
+/// Every Colab command depends only on `Transport` and `SecretStore` (plus `std.sys.Fs` /
+/// `std.sys.Stdio` / `std.sys.Clock` where appropriate), never on a concrete TLS backend or OS
+/// keyring tool. This lets the exact same Colab logic run over:
+/// - Option B (`--transport=pure`): Pure Blood TLS 1.3 (`http.tls.Live`)
+/// - Option A (`--transport=openssl`): Battle-tested OpenSSL 3.0+ (`tls.openssl.Live` via `OpenSslHttpTls`)
+/// - Tests (`Transport.Stub`, `SecretStore.Memory`): Zero-network deterministic doubles
+namespace colab_blood
+
+/// Selected network TLS backend for live runs.
+@derive(std.Eq, std.Show, Copy)
+pub enum TransportKind {
+    /// Option B: 100% pure Blood TLS 1.3 (`http.tls.Live`), zero C code executed.
+    Pure,
+    /// Option A: Battle-tested OpenSSL 3.0+ TLS 1.3 (`tls.openssl.Live` -> libssl/libcrypto).
+    OpenSsl,
+}
+
+pub fn TransportKind.parse(raw: str) -> TransportKind fails { std.Malformed } {
+    let s = raw.trim()
+    if s == "pure" || s == "blood" {
+        return .Pure
+    }
+    if s == "openssl" || s == "ssl" {
+        return .OpenSsl
+    }
+    fail std.Malformed { at: 0 }
+}
+
+pub fn TransportKind.label(k: TransportKind) -> str {
+    match k {
+        .Pure => "pure (Blood TLS 1.3)",
+        .OpenSsl => "openssl (OpenSSL 3.0+ TLS 1.3)",
+    }
+}
+
+/// HTTP request methods used across Colab REST and proxy endpoints.
+@derive(std.Eq, std.Show, Copy)
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Delete,
+}
+
+pub fn HttpMethod.as_str(m: HttpMethod) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+    }
+}
+
+/// Outbound HTTP request descriptor.
+@derive(std.Eq)
+pub struct HttpRequest {
+    pub method: HttpMethod,
+    pub url: str,
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+    pub timeout_ms: u64 = 60_000,
+    pub idle_timeout_ms: u64 = 60_000,
+}
+
+pub fn HttpRequest.get(url: str) -> HttpRequest {
+    HttpRequest { method: .Get, url: url.clone() }
+}
+
+pub fn HttpRequest.post_json(url: str, json_body: str) -> HttpRequest {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    HttpRequest {
+        method: .Post,
+        url: url.clone(),
+        headers,
+        body: std.bytes.of_str(json_body),
+    }
+}
+
+pub fn HttpRequest.post_form(url: str, form_body: str) -> HttpRequest {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    HttpRequest {
+        method: .Post,
+        url: url.clone(),
+        headers,
+        body: std.bytes.of_str(form_body),
+    }
+}
+
+pub fn HttpRequest.put_json(url: str, json_body: str) -> HttpRequest {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    HttpRequest {
+        method: .Put,
+        url: url.clone(),
+        headers,
+        body: std.bytes.of_str(json_body),
+    }
+}
+
+pub fn HttpRequest.delete(url: str) -> HttpRequest {
+    HttpRequest { method: .Delete, url: url.clone() }
+}
+
+pub fn HttpRequest.with_header(move req: HttpRequest, name: str, value: str) -> HttpRequest {
+    req.headers.push((name.clone(), value.clone()))
+    req
+}
+
+pub fn HttpRequest.with_timeout(move req: HttpRequest, total_ms: u64, idle_ms: u64) -> HttpRequest {
+    req.timeout_ms = total_ms
+    req.idle_timeout_ms = idle_ms
+    req
+}
+
+/// Buffered HTTP response returned by `Transport.request`.
+@derive(std.Eq)
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+pub fn HttpResponse.is_ok(resp: HttpResponse) -> bool {
+    resp.status >= 200u16 && resp.status < 300u16
+}
+
+pub fn HttpResponse.text(resp: HttpResponse) -> str {
+    std.text.from_utf8_lossy(resp.body.view_of())
+}
+
+pub fn HttpResponse.header(resp: HttpResponse, name: str) -> Option<str> {
+    for h in resp.headers {
+        let (k, v) = h
+        if k.eq_ignore_ascii_case(name) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Result of streaming an HTTP response body directly to disk (`Transport.download_to_file`).
+@derive(std.Eq, std.Show)
+pub struct DownloadStats {
+    pub status: u16,
+    pub bytes_written: u64,
+    pub sha256_hex: str,
+}
+
+/// Opaque handle to an active WebSocket connection owned by the active `Transport` layer.
+@derive(std.Eq, std.Show, Copy)
+pub struct WsHandle {
+    pub id: u64,
+}
+
+/// One received WebSocket event or timeout from `Transport.ws_recv`.
+@derive(std.Eq, std.Show)
+pub enum WsFrame {
+    Text(str),
+    Binary(Vec<u8>),
+    Closed { code: u16, reason: str },
+    Timeout,
+}
+
+/// Typed failures raised by `Transport`.
+@derive(std.Eq, std.Show)
+pub enum TransportError {
+    InvalidUrl { detail: str },
+    Dns { host: str, detail: str },
+    Network { detail: str },
+    Tls { detail: str },
+    Timeout { detail: str },
+    Io { detail: str },
+    WsProtocol { detail: str },
+    Closed { detail: str },
+    HttpStatus { status: u16, body: str },
+}
+
+pub fn TransportError.describe(err: TransportError) -> str {
+    match err {
+        .InvalidUrl { detail } => "invalid URL: $detail",
+        .Dns { host, detail } => "DNS failed for $host: $detail",
+        .Network { detail } => "network error: $detail",
+        .Tls { detail } => "TLS error: $detail",
+        .Timeout { detail } => "timeout: $detail",
+        .Io { detail } => "I/O error: $detail",
+        .WsProtocol { detail } => "WebSocket protocol error: $detail",
+        .Closed { detail } => "connection closed: $detail",
+        .HttpStatus { status, body } => "HTTP $status: $body",
+    }
+}
+
+/// Network transport port: REST JSON, streaming file downloads, and RFC 6455 WebSockets.
+pub service colab_blood.Transport {
+    fn request(req: HttpRequest) -> HttpResponse fails { TransportError }
+    fn download_to_file(req: HttpRequest, dest_part_path: str) -> DownloadStats fails { TransportError }
+    fn ws_open(url: str, headers: Vec<(str, str)>, connect_timeout_ms: u64) -> WsHandle fails { TransportError }
+    fn ws_send_text(h: WsHandle, text: str, timeout_ms: u64) fails { TransportError }
+    fn ws_send_binary(h: WsHandle, data: [u8], timeout_ms: u64) fails { TransportError }
+    fn ws_recv(h: WsHandle, timeout_ms: u64) -> WsFrame fails { TransportError }
+    fn ws_close(h: WsHandle)
+}
+
+/// Errors raised by `SecretStore`.
+@derive(std.Eq, std.Show)
+pub enum SecretError {
+    Unavailable { detail: str },
+    Io { detail: str },
+}
+
+pub fn SecretError.describe(err: SecretError) -> str {
+    match err {
+        .Unavailable { detail } => "secret store unavailable: $detail",
+        .Io { detail } => "secret store I/O error: $detail",
+    }
+}
+
+/// Keyring / secret storage port.
+pub shareable service colab_blood.SecretStore {
+    fn get_secret(service_name: str, username: str) -> Option<str> fails { SecretError }
+    fn set_secret(service_name: str, username: str, value: str) fails { SecretError }
+    fn delete_secret(service_name: str, username: str) fails { SecretError }
+}

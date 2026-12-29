@@ -1,0 +1,207 @@
+/// OAuth2 credential storage, automatic refresh, and `whoami` via `Authorization: Bearer`.
+///
+/// Shares the exact keyring entry (`google-colab-cli` / `oauth_token`) with Python
+/// `google-colab-cli` so existing accounts work immediately with zero re-login.
+namespace colab_blood
+
+pub const KEYRING_SERVICE: str = "google-colab-cli"
+pub const KEYRING_USERNAME: str = "oauth_token"
+pub const DEFAULT_TOKEN_URI: str = "https://oauth2.googleapis.com/token"
+pub const TOKENINFO_URL: str = "https://oauth2.googleapis.com/tokeninfo"
+
+/// Refresh tokens proactively 2 minutes before expiry.
+priv const EXPIRY_SKEW_SECS: i64 = 120
+
+@derive(std.Eq, std.Show)
+pub struct OAuthToken {
+    pub token: str,
+    pub refresh_token: str,
+    pub token_uri: str,
+    pub client_id: str,
+    pub client_secret: str,
+    pub expiry: Option<str> = .None,
+    pub account: str = "",
+    pub universe_domain: str = "googleapis.com",
+    pub scopes: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct WhoAmI {
+    pub email: str,
+    pub expires_in: str,
+    pub scope: str,
+}
+
+@derive(std.Eq, std.Show)
+pub enum AuthError {
+    NotLoggedIn,
+    BadTokenJson { detail: str },
+    RefreshFailed { detail: str },
+    Secret { err: SecretError },
+    Transport { err: TransportError },
+}
+
+pub fn AuthError.describe(err: AuthError) -> str {
+    match err {
+        .NotLoggedIn => "not logged in (no OAuth token in keyring under google-colab-cli/oauth_token; run `colab login` first)",
+        .BadTokenJson { detail } => "corrupt OAuth token in keyring: $detail",
+        .RefreshFailed { detail } => "OAuth token refresh failed: $detail",
+        .Secret { err: s } => s.describe(),
+        .Transport { err: t } => t.describe(),
+    }
+}
+
+pub fn parse_oauth_token_json(raw: str) -> OAuthToken fails { AuthError } {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    try {
+        let token = cur.str_or("token", "")?
+        let refresh_token = cur.str_or("refresh_token", "")?
+        let token_uri = cur.str_or("token_uri", DEFAULT_TOKEN_URI)?
+        let client_id = cur.str_or("client_id", "")?
+        let client_secret = cur.str_or("client_secret", "")?
+        let expiry = cur.opt_str("expiry")?
+        let account = cur.str_or("account", "")?
+        let universe_domain = cur.str_or("universe_domain", "googleapis.com")?
+        let scopes: Vec<str> = []
+        if cur.opt_field("scopes")? is .Some(sc) {
+            let iter = sc
+            loop {
+                match iter.next_elem()? {
+                    .Some(elem) => scopes.push(elem.as_str()?),
+                    .None => break,
+                }
+            }
+        }
+        OAuthToken {
+            token,
+            refresh_token,
+            token_uri,
+            client_id,
+            client_secret,
+            expiry,
+            account,
+            universe_domain,
+            scopes,
+        }
+    } catch {
+        err => fail AuthError.BadTokenJson { detail: err.format() },
+    }
+}
+
+pub fn encode_oauth_token_json(tok: OAuthToken) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("token", tok.token)
+    w.field_str("refresh_token", tok.refresh_token)
+    w.field_str("token_uri", tok.token_uri)
+    w.field_str("client_id", tok.client_id)
+    w.field_str("client_secret", tok.client_secret)
+    w.field_str("universe_domain", tok.universe_domain)
+    w.field_str("account", tok.account)
+    w.key("scopes")
+    w.begin_array()
+    for s in tok.scopes {
+        w.str(s)
+    }
+    w.end_array()
+    if tok.expiry is .Some(exp) {
+        w.field_str("expiry", exp)
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn is_token_expired(expiry_opt: Option<str>, now: std.time.Timestamp) -> bool {
+    let exp_str = match expiry_opt {
+        .Some(s) => s,
+        .None => return true,
+    }
+    if exp_str.trim().is_empty() { return true }
+    let exp_ts = try { std.time.parse_rfc3339(exp_str)? } catch { _ => return true }
+    now.ns + EXPIRY_SKEW_SECS * 1_000_000_000 >= exp_ts.ns
+}
+
+/// Loads the OAuth token from `SecretStore` and refreshes it via Google's OAuth2 token endpoint
+/// if expired or within 2 minutes of expiry, saving the updated token back to the keyring.
+pub fn get_valid_access_token() -> str
+    needs { SecretStore, Transport, std.sys.Clock }
+    fails { AuthError } {
+    let raw_opt = try { SecretStore.get_secret(KEYRING_SERVICE, KEYRING_USERNAME)? } catch {
+        err => fail AuthError.Secret { err },
+    }
+    let raw = match raw_opt {
+        .Some(s) => s,
+        .None => fail AuthError.NotLoggedIn,
+    }
+    let tok = parse_oauth_token_json(raw)?
+    let now = std.sys.Clock.wall()
+    if !tok.token.is_empty() && !is_token_expired(tok.expiry, now) {
+        return tok.token
+    }
+    if tok.refresh_token.is_empty() {
+        fail AuthError.RefreshFailed { detail: "access token expired and no refresh_token stored" }
+    }
+    if tok.client_id.is_empty() || tok.client_secret.is_empty() {
+        fail AuthError.RefreshFailed { detail: "keyring OAuth token missing client_id/client_secret; re-authenticate with `colab login`" }
+    }
+    let form: str = ""
+    form.push("client_id=")
+    std.url.encode_form(mut form, tok.client_id)
+    form.push("&client_secret=")
+    std.url.encode_form(mut form, tok.client_secret)
+    form.push("&refresh_token=")
+    std.url.encode_form(mut form, tok.refresh_token)
+    form.push("&grant_type=refresh_token")
+
+    let req = HttpRequest.post_form(tok.token_uri, form)
+        .with_header("Accept", "application/json")
+        .with_timeout(30_000, 30_000)
+    let resp = try { Transport.request(req)? } catch {
+        err => fail AuthError.Transport { err },
+    }
+    if !resp.is_ok() {
+        fail AuthError.RefreshFailed { detail: "HTTP ${resp.status}: ${resp.text()}" }
+    }
+    let cur = std.json.Cursor.new(resp.body.view_of())
+    let (new_access, expires_in): (str, i64) = try {
+        let a = cur.field("access_token")?.as_str()?
+        let e = cur.i64_or("expires_in", 3600)?
+        (a, e)
+    } catch {
+        err => fail AuthError.RefreshFailed { detail: "bad token response JSON: ${err.format()}" },
+    }
+    let new_exp = std.time.Timestamp { ns: now.ns + expires_in * 1_000_000_000 }
+    tok.token = new_access.clone()
+    tok.expiry = .Some(std.time.format_rfc3339(new_exp))
+    let updated_json = encode_oauth_token_json(tok)
+    try { SecretStore.set_secret(KEYRING_SERVICE, KEYRING_USERNAME, updated_json)? } catch {
+        err => fail AuthError.Secret { err },
+    }
+    new_access
+}
+
+/// Fetches identity for the active OAuth token via `Authorization: Bearer` header (never URL query!).
+pub fn fetch_whoami(access_token: str) -> WhoAmI
+    needs { Transport }
+    fails { AuthError } {
+    let req = HttpRequest.get(TOKENINFO_URL)
+        .with_header("Authorization", "Bearer $access_token")
+        .with_header("Accept", "application/json")
+        .with_timeout(20_000, 20_000)
+    let resp = try { Transport.request(req)? } catch {
+        err => fail AuthError.Transport { err },
+    }
+    if !resp.is_ok() {
+        fail AuthError.RefreshFailed { detail: "tokeninfo HTTP ${resp.status}: ${resp.text()}" }
+    }
+    let cur = std.json.Cursor.new(resp.body.view_of())
+    try {
+        let email = cur.str_or("email", "(unknown)")?
+        let expires_in = cur.str_or("expires_in", "")?
+        let scope = cur.str_or("scope", "")?
+        WhoAmI { email, expires_in, scope }
+    } catch {
+        err => fail AuthError.BadTokenJson { detail: err.format() },
+    }
+}

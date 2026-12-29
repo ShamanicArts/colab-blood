@@ -1,0 +1,118 @@
+/// OS Keyring adapter (`SecretStore.SecretTool`) and in-memory test adapter (`SecretStore.Memory`).
+///
+/// Shares the exact SecretService attributes (`service=google-colab-cli`, `username=oauth_token`)
+/// stored by `google-colab-cli`, so existing logins work out of the box with zero re-auth.
+namespace colab_blood
+
+priv const SECRET_TOOL_TIMEOUT_NS: u64 = 15_000_000_000
+
+/// Linux SecretService keyring adapter using `/usr/bin/secret-tool`.
+pub layer colab_blood.SecretStore.SecretTool: SecretStore needs { std.sys.Process } {
+    fn get_secret(service_name: str, username: str) -> Option<str> fails { SecretError } {
+        let cmd = std.sys.Command {
+            program: "secret-tool",
+            args: ["lookup", "service", service_name.clone(), "username", username.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: SECRET_TOOL_TIMEOUT_NS,
+        }
+        let out = try { std.sys.Process.run_status(cmd)? } catch {
+            err => fail SecretError.Unavailable { detail: "secret-tool lookup failed: ${err.path}" },
+        }
+        if out.timed_out {
+            fail SecretError.Unavailable { detail: "secret-tool lookup timed out (keyring locked?)" }
+        }
+        match out.status {
+            .Code(0) => {
+                let val = out.stdout.trim()
+                if val.is_empty() { .None } else { .Some(val) }
+            },
+            .Code(1) => .None,
+            _ => fail SecretError.Io { detail: "secret-tool lookup error: ${out.stderr.trim()}" },
+        }
+    }
+
+    fn set_secret(service_name: str, username: str, value: str) fails { SecretError } {
+        let label = "Colab CLI ($username)"
+        let cmd = std.sys.Command {
+            program: "secret-tool",
+            args: [
+                "store",
+                "--label=$label",
+                "service",
+                service_name.clone(),
+                "username",
+                username.clone(),
+            ],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: SECRET_TOOL_TIMEOUT_NS,
+        }
+        let child = try { std.sys.spawn_stdin(cmd)? } catch {
+            err => fail SecretError.Unavailable { detail: "secret-tool store spawn failed: ${err.path}" },
+        }
+        let write_err: Option<str> = try {
+            child.write_all(std.bytes.of_str(value).view_of())?
+            child.close_stdin()
+            .None
+        } catch {
+            err => .Some("secret-tool stdin write failed: ${err.path}"),
+        }
+        if write_err is .Some(msg) {
+            child.abort()
+            fail SecretError.Io { detail: msg }
+        }
+        let out = try { child.close()? } catch {
+            err => fail SecretError.Io { detail: "secret-tool store failed: ${err.path}" },
+        }
+        if out.timed_out {
+            fail SecretError.Unavailable { detail: "secret-tool store timed out" }
+        }
+        if !(out.status is .Code(0)) {
+            fail SecretError.Io { detail: "secret-tool store exited non-zero: ${out.stderr.trim()}" }
+        }
+    }
+
+    fn delete_secret(service_name: str, username: str) fails { SecretError } {
+        let cmd = std.sys.Command {
+            program: "secret-tool",
+            args: ["clear", "service", service_name.clone(), "username", username.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: SECRET_TOOL_TIMEOUT_NS,
+        }
+        let out = try { std.sys.Process.run_status(cmd)? } catch {
+            err => fail SecretError.Unavailable { detail: "secret-tool clear failed: ${err.path}" },
+        }
+        if !(out.status is .Code(0)) && !(out.status is .Code(1)) {
+            fail SecretError.Io { detail: "secret-tool clear error: ${out.stderr.trim()}" }
+        }
+    }
+}
+
+priv fn new_mem_secret_store(initial: Map<str, str>) -> std.sync.Shared<std.sync.Mutex<Map<str, str>>> {
+    std.sync.Shared.new_mutex<Map<str, str>>(initial.clone())
+}
+
+/// In-memory secret store for tests.
+pub layer colab_blood.SecretStore.Memory(initial: Map<str, str>): SecretStore {
+    let store: std.sync.Shared<std.sync.Mutex<Map<str, str>>> = new_mem_secret_store(initial)
+
+    fn get_secret(service_name: str, username: str) -> Option<str> fails { SecretError } {
+        let key = "$service_name::$username"
+        std.sync.Shared.with_mutex(store, { m => m.lookup(key) })
+    }
+
+    fn set_secret(service_name: str, username: str, value: str) fails { SecretError } {
+        let key = "$service_name::$username"
+        std.sync.Shared.with_mutex(store, { mut m => m.insert(key, value.clone()) })
+    }
+
+    fn delete_secret(service_name: str, username: str) fails { SecretError } {
+        let key = "$service_name::$username"
+        std.sync.Shared.with_mutex(store, { mut m => let _ = m.remove(key) })
+    }
+}

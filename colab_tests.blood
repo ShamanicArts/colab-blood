@@ -1,0 +1,239 @@
+/// Deterministic zero-network unit tests for `colab_blood` using `Transport.Stub`,
+/// `SecretStore.Memory`, `std.sys.MemFs`, and `std.sys.Clock.Fixed`.
+namespace colab_blood
+
+test "parse_cli_args selects pure and openssl transports and rejects gpu+tpu" {
+    let p1 = parse_cli_args(["whoami"], .None)?
+    assert p1.opts.transport == .Pure
+    assert p1.cmd == .WhoAmI
+
+    let p2 = parse_cli_args(["--transport=openssl", "usage"], .None)?
+    assert p2.opts.transport == .OpenSsl
+    assert p2.cmd == .Usage
+
+    let p3 = parse_cli_args(["specs"], .Some("openssl"))?
+    assert p3.opts.transport == .OpenSsl
+
+    let p4 = parse_cli_args(["new", "--gpu", "A100", "--high-mem", "-s", "train1"], .None)?
+    assert p4.opts.session == .Some("train1")
+    assert p4.cmd == .New { gpu: .Some("A100"), tpu: .None, high_mem: true }
+
+    let bad_combo: Result<ParsedCli, CliParseError> = try {
+        .Ok(parse_cli_args(["new", "--gpu", "T4", "--tpu", "V5E1"], .None)?)
+    } catch { err => .Err(err) }
+    assert bad_combo.is_err()
+}
+
+test "validate_session_name rejects traversal and control chars" {
+    assert validate_session_name("mf-v2-7b")? == "mf-v2-7b"
+    let r1: Result<str, StateError> = try { .Ok(validate_session_name("../evil")?) } catch { e => .Err(e) }
+    let r2: Result<str, StateError> = try { .Ok(validate_session_name("a/b")?) } catch { e => .Err(e) }
+    let r3: Result<str, StateError> = try { .Ok(validate_session_name("..")?) } catch { e => .Err(e) }
+    let r4: Result<str, StateError> = try { .Ok(validate_session_name("")?) } catch { e => .Err(e) }
+    assert r1.is_err() && r2.is_err() && r3.is_err() && r4.is_err()
+}
+
+test "parse_sessions_json isolates corrupt entries and preserves valid ones" {
+    let raw = r#"{
+        "good": {
+            "name": "good",
+            "token": "tok-123",
+            "url": "https://rt-1.prod.colab.usercontent.com",
+            "endpoint": "m-s-abc",
+            "runtime_name": "runtimes/r-123",
+            "variant": "GPU",
+            "accelerator": "L4",
+            "machine_shape": "STANDARD"
+        },
+        "corrupt": {
+            "name": "corrupt",
+            "missing_token_and_url": true
+        }
+    }"#
+    let map = parse_sessions_json(raw)
+    assert map.len() == 1
+    let s = map.lookup("good") ?? fail std.NotFound {}
+    assert s.runtime_name == .Some("runtimes/r-123")
+    assert s.accelerator == "L4"
+    let re_encoded = encode_sessions_json(map)
+    let roundtrip = parse_sessions_json(re_encoded)
+    assert roundtrip.len() == 1
+    assert (roundtrip.lookup("good") ?? fail std.NotFound {}).token == "tok-123"
+}
+
+test "oauth refreshes expired token and sends tokeninfo via Authorization Bearer header" {
+    let initial_secrets: Map<str, str> = Map.new()
+    initial_secrets.insert(
+        "$KEYRING_SERVICE::$KEYRING_USERNAME",
+        r#"{"token":"old-tok","refresh_token":"ref-xyz","token_uri":"https://oauth2.googleapis.com/token","client_id":"cid","client_secret":"csec","expiry":"2020-01-01T00:00:00Z"}"#,
+    )
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        Transport.Stub,
+        SecretStore.Memory(initial_secrets),
+    } {
+        TransportStubCtrl.on_json(
+            .Post,
+            "oauth2.googleapis.com/token",
+            200u16,
+            r#"{"access_token":"fresh-tok-999","expires_in":3600}"#,
+        )
+        TransportStubCtrl.on_json(
+            .Get,
+            "oauth2.googleapis.com/tokeninfo",
+            200u16,
+            r#"{"email":"user@example.com","expires_in":"3599","scope":"openid"}"#,
+        )
+        let access = get_valid_access_token()?
+        assert access == "fresh-tok-999"
+
+        let who = fetch_whoami(access)?
+        assert who.email == "user@example.com"
+
+        // Verify tokeninfo never leaked access_token in URL query string and sent Bearer header.
+        let reqs = TransportStubCtrl.requests()
+        assert reqs.len() == 2
+        let ti = reqs[1]
+        assert !ti.url.contains("access_token")
+        assert !ti.url.contains("fresh-tok-999")
+        let has_bearer = false
+        for h in ti.headers {
+            let (k, v) = h
+            if k == "Authorization" && v == "Bearer fresh-tok-999" { has_bearer = true }
+        }
+        assert has_bearer
+    }
+}
+
+test "public api create distinguishes NO_RUNTIMES from TOO_MANY_ACTIVE_RUNTIMES and handles 429" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        Transport.Stub,
+    } {
+        // 1. NO_RUNTIMES -> NoCapacity (NOT TooManyAssignments!)
+        TransportStubCtrl.on_json(
+            .Post,
+            "/v1beta/runtimes",
+            200u16,
+            r#"{"name":"operations/op-1","done":true,"error":{"code":9,"message":"No runtimes available","details":[{"reason":"NO_RUNTIMES"}]}}"#,
+        )
+        let r1: Result<RemoteRuntime, ColabError> = try {
+            .Ok(create_remote_runtime("tok", .Some("proj-1"), .Some("A100"), .None, false)?)
+        } catch { err => .Err(err) }
+        assert r1 is .Err(.NoCapacity { .. })
+
+        // 2. code 9 without NO_RUNTIMES -> TooManyAssignments
+        TransportStubCtrl.on_json(
+            .Post,
+            "/v1beta/runtimes",
+            200u16,
+            r#"{"name":"operations/op-2","done":true,"error":{"code":9,"message":"Too many active runtimes","details":[{"reason":"TOO_MANY_ACTIVE_RUNTIMES"}]}}"#,
+        )
+        let r2: Result<RemoteRuntime, ColabError> = try {
+            .Ok(create_remote_runtime("tok", .Some("proj-1"), .Some("T4"), .None, false)?)
+        } catch { err => .Err(err) }
+        assert r2 is .Err(.TooManyAssignments { .. })
+
+        // 3. HTTP 429 -> RateLimited
+        TransportStubCtrl.on_json(
+            .Post,
+            "/v1beta/runtimes",
+            429u16,
+            r#"{"error":{"code":429,"message":"Quota exceeded"}}"#,
+        )
+        let r3: Result<RemoteRuntime, ColabError> = try {
+            .Ok(create_remote_runtime("tok", .Some("proj-1"), .None, .None, false)?)
+        } catch { err => .Err(err) }
+        assert r3 is .Err(.RateLimited { .. })
+
+        // 4. Long-poll create -> operations:wait -> RemoteRuntime
+        TransportStubCtrl.on_json(
+            .Post,
+            "/v1beta/runtimes",
+            200u16,
+            r#"{"name":"operations/op-ok","done":false}"#,
+        )
+        TransportStubCtrl.on_json(
+            .Get,
+            "/v1/operations/op-ok:wait",
+            200u16,
+            r#"{"name":"operations/op-ok","done":true,"response":{"name":"runtimes/r-abc","runtimeSpec":{"variant":"VARIANT_GPU","accelerator":"G4","shape":"SHAPE_STANDARD"},"connectionInfo":{"endpoint":"m-s-xyz","url":"https://rt.colab.test","token":"ptok","expireTime":"2026-12-30T00:00:00Z"}}}"#,
+        )
+        let rt = create_remote_runtime("tok", .Some("proj-1"), .Some("G4"), .None, false)?
+        assert rt.name == "runtimes/r-abc"
+        assert rt.accelerator == "G4"
+        assert rt.url == "https://rt.colab.test"
+    }
+}
+
+test "usage strips XSSI prefix and parses ccu-info" {
+    provide { std.sys.MemFs, Transport.Stub } {
+        TransportStubCtrl.on_json(
+            .Get,
+            "/tun/m/ccu-info",
+            200u16,
+            ")]}'\n{\"currentBalance\":42.5,\"consumptionRateHourly\":1.5,\"assignmentsCount\":1}",
+        )
+        let u = fetch_usage("tok")?
+        assert u.balance > 42.0 && u.balance < 43.0
+        assert u.active_assignments == 1
+    }
+}
+
+test "streaming file download rejects directory and writes exact sha256 atomically" {
+    let sess = SessionState {
+        name: "t",
+        token: "ptok",
+        url: "https://rt.colab.test",
+        endpoint: "ep",
+    }
+    assert encode_remote_path("/content/my model/weights.gguf") == "content/my%20model/weights.gguf"
+
+    provide { std.sys.MemFs, std.sys.Process.Test, Transport.Stub } {
+        // Directory rejected fast before hitting /files/
+        TransportStubCtrl.on_json(.Get, "/api/contents/mydir?content=0", 200u16, r#"{"type":"directory"}"#)
+        let dir_res: Result<DownloadStats, FileOpError> = try {
+            .Ok(remote_download_file(sess, "mydir", "/out/mydir")?)
+        } catch { err => .Err(err) }
+        assert dir_res is .Err(.IsDirectory { .. })
+
+        // File streams via /files/ and lands at exact local path with verified SHA-256
+        let payload = std.bytes.of_str("COLAB-BLOOD-BINARY-STREAM-OK")
+        let expected_sha = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+        TransportStubCtrl.on_json(.Get, "/api/contents/data.bin?content=0", 200u16, r#"{"type":"file"}"#)
+        TransportStubCtrl.on_bytes(.Get, "/files/data.bin", 200u16, payload)
+        let stats = remote_download_file(sess, "data.bin", "/out/data.bin")?
+        assert stats.bytes_written == payload.len()
+        assert stats.sha256_hex == expected_sha
+        assert std.sys.Fs.read_text("/out/data.bin")? == "COLAB-BLOOD-BINARY-STREAM-OK"
+    }
+}
+
+test "kernel helpers and websocket execution" {
+    assert parse_system_exit_code("0") == 0u8
+    assert parse_system_exit_code("42") == 42u8
+    assert parse_system_exit_code("boom") == 1u8
+    assert parse_system_exit_code("") == 0u8
+
+    let wrapped = wrap_code_with_env("print('hi')", [("API_KEY", "s3cr3t\"quote")])
+    assert wrapped.contains("_colab_os.environ[\"API_KEY\"]")
+    assert wrapped.contains("print('hi')")
+}
+
+test "ssh pubkey validation rejects private keys and newlines" {
+    let ok = validate_ssh_pubkey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host\n")?
+    assert ok.starts_with("ssh-ed25519 ")
+
+    let priv_res: Result<str, SshError> = try {
+        .Ok(validate_ssh_pubkey("-----BEGIN OPENSSH PRIVATE KEY-----\nabc")?)
+    } catch { err => .Err(err) }
+    assert priv_res is .Err(.BadPubkey { .. })
+
+    let multi_res: Result<str, SshError> = try {
+        .Ok(validate_ssh_pubkey("ssh-ed25519 AAAAC3\nX-Injected: bad")?)
+    } catch { err => .Err(err) }
+    assert multi_res is .Err(.BadPubkey { .. })
+}

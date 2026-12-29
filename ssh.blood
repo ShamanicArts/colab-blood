@@ -1,0 +1,136 @@
+/// Colab SSH-over-WebSocket proxy (`/colab/ssh`).
+///
+/// Zero-slop guarantees:
+/// - Validates public key before opening WebSocket (refuses private key files!)
+/// - Sends `X-Colab-Ssh-Pubkey` + `X-Colab-Runtime-Proxy-Token`, NO `Origin` header
+/// - Bridges binary WS frames <-> stdin/stdout for OpenSSH `ProxyCommand`
+namespace colab_blood
+
+@derive(std.Eq, std.Show)
+pub enum SshError {
+    BadPubkey { detail: str },
+    Io { detail: str },
+    Transport { err: TransportError },
+}
+
+pub fn SshError.describe(err: SshError) -> str {
+    match err {
+        .BadPubkey { detail } => "invalid SSH public key: $detail",
+        .Io { detail } => "SSH I/O error: $detail",
+        .Transport { err: t } => t.describe(),
+    }
+}
+
+/// Validates that `raw` looks like an OpenSSH public key line (and never a private key).
+pub fn validate_ssh_pubkey(raw: str) -> str fails { SshError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail SshError.BadPubkey { detail: "public key is empty" }
+    }
+    if trimmed.contains("PRIVATE KEY") {
+        fail SshError.BadPubkey { detail: "refusing private key material where a public key is expected" }
+    }
+    if trimmed.contains("\n") || trimmed.contains("\r") {
+        fail SshError.BadPubkey { detail: "public key must be a single line" }
+    }
+    let ok_prefix = trimmed.starts_with("ssh-ed25519 ")
+        || trimmed.starts_with("ssh-rsa ")
+        || trimmed.starts_with("ecdsa-sha2-")
+        || trimmed.starts_with("sk-ssh-ed25519@")
+        || trimmed.starts_with("sk-ecdsa-sha2-")
+    if !ok_prefix {
+        fail SshError.BadPubkey { detail: "unrecognized OpenSSH public key prefix" }
+    }
+    trimmed
+}
+
+/// Finds the default SSH public key in `~/.ssh/` or reads an explicit path.
+pub fn load_ssh_pubkey(explicit_path: Option<str>) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { SshError } {
+    if explicit_path is .Some(p) && !p.is_empty() {
+        let raw = try { std.sys.Fs.read_text(p)? } catch {
+            std.sys.IoError { kind: _, path } => fail SshError.BadPubkey { detail: "cannot read $path" },
+            std.Malformed { .. } => fail SshError.BadPubkey { detail: "pubkey $p is not valid UTF-8" },
+        }
+        return validate_ssh_pubkey(raw)?
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let candidates: Vec<str> = [
+        std.path.join(home, ".ssh/id_ed25519.pub"),
+        std.path.join(home, ".ssh/id_ecdsa.pub"),
+        std.path.join(home, ".ssh/id_rsa.pub"),
+    ]
+    for path in candidates {
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+        if text_opt is .Some(raw) {
+            return validate_ssh_pubkey(raw)?
+        }
+    }
+    fail SshError.BadPubkey { detail: "no SSH public key found in ~/.ssh/ (pass --pubkey <path>)" }
+}
+
+/// Opens `/colab/ssh` WebSocket and pumps binary frames <-> `stdin`/`stdout` (for OpenSSH `ProxyCommand`).
+pub fn run_ssh_proxy(session: SessionState, pubkey: str)
+    needs { Transport, std.sys.Stdio } fails { SshError } {
+    let valid_pub = validate_ssh_pubkey(pubkey)?
+    let base = session.url.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let wss_base = if base.starts_with("https://") {
+        "wss://${base[8..base.len()]}"
+    } else {
+        base
+    }
+    let url = "$wss_base/colab/ssh"
+    let headers: Vec<(str, str)> = [
+        ("X-Colab-Runtime-Proxy-Token", session.token.clone()),
+        ("X-Colab-Client-Agent", COLAB_CLIENT_AGENT),
+        ("X-Colab-Ssh-Pubkey", valid_pub),
+    ]
+    let ws = try { Transport.ws_open(url, headers, 20_000)? } catch {
+        err => fail SshError.Transport { err },
+    }
+    let in_buf = std.bytes.Bytes.with_capacity(16_384)
+    let res: Result<(), SshError> = try {
+        loop {
+            // Check incoming WebSocket frame with short poll slice.
+            let frame = try { Transport.ws_recv(ws, 20)? } catch {
+                err => fail SshError.Transport { err },
+            }
+            match move frame {
+                .Binary(bytes) => {
+                    if bytes.len() > 0 {
+                        try { std.sys.Stdio.write_out(bytes.view_of())? } catch {
+                            err => fail SshError.Io { detail: "stdout write failed: ${err.path}" },
+                        }
+                    }
+                },
+                .Text(text) => {
+                    if !text.is_empty() {
+                        try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())? } catch {
+                            err => fail SshError.Io { detail: "stdout write failed: ${err.path}" },
+                        }
+                    }
+                },
+                .Closed { code: _, reason: _ } => break,
+                .Timeout => (),
+            }
+            // Forward stdin -> binary WebSocket frame when available.
+            in_buf.clear()
+            let read_res: Option<u64> = try { .Some(std.sys.Stdio.read_in(mut in_buf)?) } catch {
+                err => {
+                    if err.kind is .WouldBlock { .None }
+                    else { fail SshError.Io { detail: "stdin read failed: ${err.path}" } }
+                },
+            }
+            if read_res is .Some(n) {
+                if n == 0 { break }
+                try { Transport.ws_send_binary(ws, in_buf.view_of(), 15_000)? } catch {
+                    err => fail SshError.Transport { err },
+                }
+            }
+        }
+        .Ok(())
+    } catch { err => .Err(err) }
+    Transport.ws_close(ws)
+    if res is .Err(err) { fail err }
+}
