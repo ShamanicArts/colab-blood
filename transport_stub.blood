@@ -22,12 +22,14 @@ pub struct StubTransportState {
     pub recorded_requests: Vec<HttpRequest>,
     pub ws_script: Vec<WsFrame>,
     pub ws_sessions: Vec<StubWsState>,
+    pub ws_open_failures: Vec<TransportError>,
 }
 
 pub shareable service colab_blood.TransportStubCtrl {
     fn on_json(method: HttpMethod, url_contains: str, status: u16, json_body: str)
     fn on_bytes(method: HttpMethod, url_contains: str, status: u16, bytes: Vec<u8>)
     fn push_ws_frame(frame: WsFrame)
+    fn fail_next_ws_open(err: TransportError)
     fn requests() -> Vec<HttpRequest>
     fn ws_sent_texts(handle_id: u64) -> Vec<str>
 }
@@ -39,6 +41,7 @@ priv fn new_stub_transport_state() -> std.sync.Shared<std.sync.Mutex<StubTranspo
             recorded_requests: [],
             ws_script: [],
             ws_sessions: [],
+            ws_open_failures: [],
         }
     )
 }
@@ -121,6 +124,12 @@ pub layer colab_blood.Transport.Stub: Transport, TransportStubCtrl needs { std.s
         })
     }
 
+    fn fail_next_ws_open(err: TransportError) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.ws_open_failures.push(err.clone())
+        })
+    }
+
     fn requests() -> Vec<HttpRequest> {
         std.sync.Shared.with_mutex(state, { s => s.recorded_requests.clone() })
     }
@@ -153,6 +162,12 @@ pub layer colab_blood.Transport.Stub: Transport, TransportStubCtrl needs { std.s
     }
 
     fn ws_open(url: str, _headers: Vec<(str, str)>, _connect_timeout_ms: u64) -> WsHandle fails { TransportError } {
+        let injected_err: Option<TransportError> = std.sync.Shared.with_mutex(state, { mut s =>
+            try { .Some(s.ws_open_failures.pop()?) } catch { std.NotFound {} => .None }
+        })
+        if injected_err is .Some(err) {
+            fail err
+        }
         let id = std.sync.Shared.with_mutex(state, { mut s =>
             let script = s.ws_script.clone()
             s.ws_sessions.push(StubWsState {

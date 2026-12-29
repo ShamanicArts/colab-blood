@@ -352,6 +352,14 @@ test "kernel helpers, restart_kernel, and ssh command forwarding" {
         restart_kernel(sess)?
     }
 
+    // Verify ws_open_with_retries recovers from a transient 101 handshake timeout
+    provide { std.sys.MemFs, std.sys.Clock.Live, Transport.Stub } {
+        TransportStubCtrl.fail_next_ws_open(TransportError.Timeout { detail: "WebSocket 101 handshake timed out" })
+        let h = ws_open_with_retries("wss://rt.colab.test/api/kernels/k/channels", [], 2, 0)?
+        assert h.id == 1
+        Transport.ws_close(h)
+    }
+
     let ok = validate_ssh_pubkey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host\n")?
     assert ok.starts_with("ssh-ed25519 ")
 

@@ -318,6 +318,45 @@ priv fn read_stdin_line() -> str needs { std.sys.Stdio } {
     std.text.from_utf8_lossy(buf.view_of()).trim()
 }
 
+priv fn is_retryable_ws_open_err(err: TransportError) -> bool {
+    match err {
+        .Timeout { .. } | .Closed { .. } | .Network { .. } => true,
+        .WsProtocol { detail } =>
+            detail.contains("502") || detail.contains("503") || detail.contains("504"),
+        .HttpStatus { status, .. } => status == 502u16 || status == 503u16 || status == 504u16,
+        _ => false,
+    }
+}
+
+/// Opens the kernel WebSocket with bounded retries on transient 101/connect stalls.
+/// Strictly runs before `execute_request` is sent, so code is never executed twice.
+priv fn ws_open_with_retries(
+    ws_url: str,
+    headers: Vec<(str, str)>,
+    max_retries: u64,
+    backoff_base_ms: i64,
+) -> WsHandle needs { Transport, std.sys.Clock } fails { KernelError } {
+    let attempt: u64 = 0
+    loop {
+        let res: Result<WsHandle, TransportError> = try {
+            .Ok(Transport.ws_open(ws_url, headers, 25_000)?)
+        } catch { err => .Err(err) }
+        match move res {
+            .Ok(ws) => return ws,
+            .Err(err) => {
+                if attempt < max_retries && is_retryable_ws_open_err(err) {
+                    attempt += 1
+                    if backoff_base_ms > 0 {
+                        std.time.sleep(std.time.millis(backoff_base_ms * attempt.to_i64()))
+                    }
+                    continue
+                }
+                fail KernelError.Transport { err }
+            },
+        }
+    }
+}
+
 /// Executes Python `code` on the session's Jupyter kernel over `wss://.../api/kernels/{id}/channels`,
 /// supporting streaming stdout/stderr, idle timeouts, `colab_request` capture, and `input_request`.
 pub fn execute_on_kernel_with_options(
@@ -353,9 +392,7 @@ pub fn execute_on_kernel_with_options(
         ("X-Colab-Runtime-Proxy-Token", session.token.clone()),
         ("X-Colab-Client-Agent", COLAB_CLIENT_AGENT),
     ]
-    let ws = try { Transport.ws_open(ws_url, headers, 20_000)? } catch {
-        err => fail KernelError.Transport { err },
-    }
+    let ws = ws_open_with_retries(ws_url, headers, 2, 1_000)?
 
     let final_code = wrap_code_with_env(code, env_vars)
     let date_str = std.time.format_rfc3339(std.sys.Clock.wall())
