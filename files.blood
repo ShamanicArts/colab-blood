@@ -1,9 +1,15 @@
-/// Colab runtime file operations: `ls`, streaming `/files/` `download`, `upload`, and `rm`.
+/// Colab runtime file operations: `ls`, streaming `/files/` `download`, chunked streaming
+/// `upload`, and `rm`.
 ///
-/// Zero-OOM guarantee: `download` streams directly from `GET /files/{path}` in 1 MiB chunks
-/// into a sibling `.part` file with on-the-fly SHA-256 and atomic `std.sys.Fs.rename` — flat
-/// ~2 MiB RSS even on multi-GB GGUF checkpoints (vs Python's 11 GB base64 JSON OOM).
+/// Zero-OOM guarantees:
+/// - `download` streams `GET /files/{path}` in 1 MiB chunks into a sibling `.part` file with
+///   on-the-fly SHA-256 and atomic `std.sys.Fs.rename`.
+/// - `upload` streams local files in 1 MiB chunks via Jupyter Contents API chunked `PUT`
+///   (`chunk: 1, 2, ..., -1`), keeping peak RAM flat even on multi-GB uploads.
 namespace colab_blood
+
+/// 1 MiB raw bytes per upload chunk (base64 expands to ~1.33 MiB per PUT).
+pub const UPLOAD_CHUNK_BYTES: u64 = 1_048_576
 
 @derive(std.Eq, std.Show)
 pub struct RemoteFileEntry {
@@ -112,6 +118,15 @@ pub fn remote_list_dir(session: SessionState, remote_path: str) -> Vec<RemoteFil
     out
 }
 
+priv fn remove_part_best_effort(part_path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(part_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 /// Streams a remote file from `GET /files/{path}` directly into `<local_path>.part` and
 /// atomically renames it into place on completion.
 pub fn remote_download_file(session: SessionState, remote_path: str, local_path: str) -> DownloadStats
@@ -132,13 +147,13 @@ pub fn remote_download_file(session: SessionState, remote_path: str, local_path:
         fail FileOpError.ApiError { status: meta_resp.status, detail: meta_resp.text() }
     }
     let meta_cur = std.json.Cursor.new(meta_resp.body.view_of())
-    let meta_type = try { meta_cur.str_or("type", "file")? } catch { _ => "file" }
+    let meta_type = try { meta_cur.str_or("type", "file")? } catch { std.json.Bad { .. } => "file" }
     if meta_type == "directory" {
         fail FileOpError.IsDirectory { path: remote_path.clone() }
     }
 
     // 2. Ensure parent directory exists, then stream /files/{path} into a sibling .part file.
-    let parent_opt: Option<str> = try { .Some(std.path.parent(local_path)?) } catch { _ => .None }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(local_path)?) } catch { std.NotFound {} => .None }
     if parent_opt is .Some(dir) && !dir.is_empty() {
         try { std.sys.Fs.make_dir_all(dir)? } catch {
             err => fail FileOpError.Io { detail: "mkdir $dir: ${err.path}" },
@@ -148,11 +163,10 @@ pub fn remote_download_file(session: SessionState, remote_path: str, local_path:
     let part_path = "$local_path.colab-blood-$pid.part"
 
     let dl_url = "$base/files/$encoded?authuser=0"
-    // Idle timeout 300s, total timeout 0 (no cap on multi-GB files while bytes are flowing).
     let dl_req = proxy_headers(HttpRequest.get(dl_url).with_timeout(0, 300_000), session.token)
     let stats = try { Transport.download_to_file(dl_req, part_path)? } catch {
         err => {
-            let _ = try { std.sys.Fs.remove(part_path)? } catch { _ => () }
+            remove_part_best_effort(part_path)
             match err {
                 .HttpStatus { status: 404u16, body: _ } => fail FileOpError.NotFound { path: remote_path.clone() },
                 .HttpStatus { status, body } => fail FileOpError.ApiError { status, detail: body },
@@ -163,46 +177,116 @@ pub fn remote_download_file(session: SessionState, remote_path: str, local_path:
 
     try { std.sys.Fs.rename(part_path, local_path)? } catch {
         err => {
-            let _ = try { std.sys.Fs.remove(part_path)? } catch { _ => () }
+            remove_part_best_effort(part_path)
             fail FileOpError.Io { detail: "rename $part_path -> $local_path: ${err.path}" }
         },
     }
     stats
 }
 
-/// Uploads a local file to `PUT /api/contents/{remote_path}` (base64 JSON payload).
-pub fn remote_upload_file(session: SessionState, local_path: str, remote_path: str) -> u64
-    needs { Transport, std.sys.Fs } fails { FileOpError } {
-    let raw = try { std.sys.Fs.read(local_path)? } catch {
-        err => fail FileOpError.Io { detail: "read $local_path: ${err.path}" },
-    }
-    let n = raw.len()
-    let b64 = std.enc.base64_str(raw.view_of(), .Standard)
-    let parts = remote_path.split("/")
-    let filename = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { remote_path.clone() }
+priv struct UploadTarget {
+    url: str,
+    token: str,
+    filename: str,
+    remote_path: str,
+}
 
+priv fn put_upload_chunk(
+    target: UploadTarget,
+    raw_chunk: [u8],
+    chunk_num: i64,
+) needs { Transport } fails { FileOpError } {
+    let b64 = std.enc.base64_str(raw_chunk, .Standard)
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("name", filename)
-    w.field_str("path", remote_path)
+    w.field_str("name", target.filename)
+    w.field_str("path", target.remote_path)
     w.field_str("type", "file")
     w.field_str("format", "base64")
     w.field_str("content", b64)
-    w.field_u64("chunk", 1)
+    w.field_i64("chunk", chunk_num)
     w.end_object()
     let payload = w.finish()
 
-    let base = trim_trailing_slash(session.url)
-    let encoded = encode_remote_path(remote_path)
-    let url = "$base/api/contents/$encoded?authuser=0"
-    let req = proxy_headers(HttpRequest.put_json(url, payload).with_timeout(300_000, 300_000), session.token)
+    let req = proxy_headers(HttpRequest.put_json(target.url, payload).with_timeout(300_000, 300_000), target.token)
     let resp = try { Transport.request(req)? } catch {
         err => fail FileOpError.Transport { err },
     }
     if !resp.is_ok() {
         fail FileOpError.ApiError { status: resp.status, detail: resp.text() }
     }
-    n
+}
+
+/// Streams a local file to `PUT /api/contents/{remote_path}` in `chunk_bytes` slices
+/// (`chunk: 1` for single-chunk files, or `chunk: 1, 2, ..., -1` for multi-chunk files).
+pub fn remote_upload_file_chunked(
+    session: SessionState,
+    local_path: str,
+    remote_path: str,
+    chunk_bytes: u64,
+) -> u64 needs { Transport, std.sys.Fs } fails { FileOpError } {
+    let eff_chunk: u64 = if chunk_bytes == 0 { UPLOAD_CHUNK_BYTES } else { chunk_bytes }
+    let fd = try { std.sys.Fs.open(local_path, .Read)? } catch {
+        err => fail FileOpError.Io { detail: "open $local_path: ${err.path}" },
+    }
+    let size_res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Fs.size(fd)?) } catch { err => .Err(err) }
+    let total_size = match move size_res {
+        .Ok(sz) => sz,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail FileOpError.Io { detail: "stat $local_path: ${err.path}" }
+        },
+    }
+
+    let parts = remote_path.split("/")
+    let filename = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { remote_path.clone() }
+    let base = trim_trailing_slash(session.url)
+    let encoded = encode_remote_path(remote_path)
+    let url = "$base/api/contents/$encoded?authuser=0"
+
+    let target = UploadTarget {
+        url,
+        token: session.token.clone(),
+        filename,
+        remote_path: remote_path.clone(),
+    }
+    let res: Result<u64, FileOpError> = try {
+        if total_size == 0 {
+            put_upload_chunk(target, [], 1)?
+            .Ok(0)
+        } else {
+            let offset: u64 = 0
+            let chunk_idx: i64 = 1
+            let buf = std.bytes.Bytes.with_capacity(eff_chunk)
+            while offset < total_size {
+                let remaining = total_size - offset
+                let want = if remaining < eff_chunk { remaining } else { eff_chunk }
+                buf.clear()
+                let got = try { std.sys.Fs.read_at(fd, offset, want, mut buf)? } catch {
+                    err => fail FileOpError.Io { detail: "read $local_path at $offset: ${err.path}" },
+                }
+                if got == 0 { break }
+                offset += got
+                let is_last = offset >= total_size
+                let wire_chunk: i64 = if is_last && chunk_idx > 1 { -1 } else { chunk_idx }
+                put_upload_chunk(target, buf.view_of(), wire_chunk)?
+                chunk_idx += 1
+            }
+            .Ok(offset)
+        }
+    } catch { err => .Err(err) }
+
+    std.sys.Fs.close_quiet(move fd)
+    match move res {
+        .Ok(n) => n,
+        .Err(err) => fail err,
+    }
+}
+
+/// Uploads a local file using 1 MiB chunked streaming (`UPLOAD_CHUNK_BYTES`).
+pub fn remote_upload_file(session: SessionState, local_path: str, remote_path: str) -> u64
+    needs { Transport, std.sys.Fs } fails { FileOpError } {
+    remote_upload_file_chunked(session, local_path, remote_path, UPLOAD_CHUNK_BYTES)?
 }
 
 /// Removes a remote file or directory via `DELETE /api/contents/{remote_path}`.

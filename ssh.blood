@@ -1,9 +1,12 @@
-/// Colab SSH-over-WebSocket proxy (`/colab/ssh`).
+/// Colab SSH-over-WebSocket proxy (`/colab/ssh`) and OpenSSH launcher.
 ///
 /// Zero-slop guarantees:
-/// - Validates public key before opening WebSocket (refuses private key files!)
+/// - Validates public key before opening WebSocket (refuses private key material & CRLF injection)
+/// - Default discovery prefers `id_ed25519.pub` -> `id_ecdsa.pub` (never auto-selects RSA, which Colab rejects)
+/// - Supports `-i <private_key>` by deriving the matching `.pub` via `ssh-keygen -y -f`
 /// - Sends `X-Colab-Ssh-Pubkey` + `X-Colab-Runtime-Proxy-Token`, NO `Origin` header
-/// - Bridges binary WS frames <-> stdin/stdout for OpenSSH `ProxyCommand`
+/// - Full-duplex `--proxy-mode` polls `stdin` (fd 0) via `std.sys.Poll` so neither direction blocks
+/// - Interactive `colab-blood ssh [-s NAME] [-- CMD...]` launches OpenSSH directly with clean ProxyCommand
 namespace colab_blood
 
 @derive(std.Eq, std.Show)
@@ -34,44 +37,182 @@ pub fn validate_ssh_pubkey(raw: str) -> str fails { SshError } {
         fail SshError.BadPubkey { detail: "public key must be a single line" }
     }
     let ok_prefix = trimmed.starts_with("ssh-ed25519 ")
-        || trimmed.starts_with("ssh-rsa ")
         || trimmed.starts_with("ecdsa-sha2-")
         || trimmed.starts_with("sk-ssh-ed25519@")
         || trimmed.starts_with("sk-ecdsa-sha2-")
+        || trimmed.starts_with("ssh-rsa ")
     if !ok_prefix {
         fail SshError.BadPubkey { detail: "unrecognized OpenSSH public key prefix" }
     }
     trimmed
 }
 
-/// Finds the default SSH public key in `~/.ssh/` or reads an explicit path.
-pub fn load_ssh_pubkey(explicit_path: Option<str>) -> str
-    needs { std.sys.Fs, std.sys.Env } fails { SshError } {
+priv fn derive_pubkey_via_keygen(private_key_path: str) -> str
+    needs { std.sys.Process } fails { SshError } {
+    let cmd = std.sys.Command {
+        program: "ssh-keygen",
+        args: ["-y", "-f", private_key_path.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 10_000_000_000,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        err => fail SshError.BadPubkey { detail: "ssh-keygen failed for $private_key_path: ${err.path}" },
+    }
+    if !(out.status is .Code(0)) {
+        fail SshError.BadPubkey { detail: "ssh-keygen -y -f $private_key_path failed: ${out.stderr.trim()}" }
+    }
+    validate_ssh_pubkey(out.stdout)?
+}
+
+/// Resolves an SSH public key from an explicit `--pubkey`/`-i` path (supporting both `.pub` and
+/// private key files) or default `~/.ssh/id_ed25519.pub` -> `~/.ssh/id_ecdsa.pub`.
+pub fn load_ssh_pubkey(explicit_path: Option<str>) -> (str, Option<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { SshError } {
     if explicit_path is .Some(p) && !p.is_empty() {
         let raw = try { std.sys.Fs.read_text(p)? } catch {
             std.sys.IoError { kind: _, path } => fail SshError.BadPubkey { detail: "cannot read $path" },
-            std.Malformed { .. } => fail SshError.BadPubkey { detail: "pubkey $p is not valid UTF-8" },
+            std.Malformed { .. } => fail SshError.BadPubkey { detail: "key file $p is not valid UTF-8" },
         }
-        return validate_ssh_pubkey(raw)?
+        if raw.contains("PRIVATE KEY") {
+            let pub_sidecar = "$p.pub"
+            let sidecar_opt: Option<str> = try { .Some(std.sys.Fs.read_text(pub_sidecar)?) } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            let pk = match sidecar_opt {
+                .Some(s) => validate_ssh_pubkey(s)?,
+                .None => derive_pubkey_via_keygen(p)?,
+            }
+            return (pk, .Some(p.clone()))
+        }
+        return (validate_ssh_pubkey(raw)?, .None)
     }
     let home = std.sys.Env.var("HOME") ?? "."
-    let candidates: Vec<str> = [
-        std.path.join(home, ".ssh/id_ed25519.pub"),
-        std.path.join(home, ".ssh/id_ecdsa.pub"),
-        std.path.join(home, ".ssh/id_rsa.pub"),
+    // Colab rejects RSA keys on /colab/ssh, so auto-select ed25519 -> ecdsa only.
+    let candidates: Vec<(str, str)> = [
+        (std.path.join(home, ".ssh/id_ed25519.pub"), std.path.join(home, ".ssh/id_ed25519")),
+        (std.path.join(home, ".ssh/id_ecdsa.pub"), std.path.join(home, ".ssh/id_ecdsa")),
     ]
-    for path in candidates {
-        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    for pair in candidates {
+        let (pub_path, priv_path) = pair
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(pub_path)?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
         if text_opt is .Some(raw) {
-            return validate_ssh_pubkey(raw)?
+            let pk = validate_ssh_pubkey(raw)?
+            let priv_exists = try { std.sys.Fs.exists(priv_path)? } catch { std.sys.IoError { .. } => false }
+            return (pk, if priv_exists { .Some(priv_path.clone()) } else { .None })
         }
     }
-    fail SshError.BadPubkey { detail: "no SSH public key found in ~/.ssh/ (pass --pubkey <path>)" }
+    fail SshError.BadPubkey { detail: "no ed25519/ecdsa SSH public key found in ~/.ssh/ (pass -i or --pubkey)" }
 }
 
-/// Opens `/colab/ssh` WebSocket and pumps binary frames <-> `stdin`/`stdout` (for OpenSSH `ProxyCommand`).
+/// Shell-quotes a single argument safely for OpenSSH `ProxyCommand` (`'...'`).
+pub fn shell_quote_arg(s: str) -> str {
+    let escaped = s.replace("'", "'\"'\"'")
+    "'$escaped'"
+}
+
+/// Builds the exact OpenSSH argument list for `colab-blood ssh` (forwarding transport/auth/config flags).
+pub fn build_ssh_command_args(
+    self_bin: str,
+    opts: GlobalOpts,
+    session_name: str,
+    identity_path: Option<str>,
+    pubkey_path: Option<str>,
+    remote_cmd: Vec<str>,
+) -> Vec<str> {
+    let proxy: str = shell_quote_arg(self_bin)
+    let tr_flag = match opts.transport {
+        .Pure => "--transport=pure",
+        .OpenSsl => "--transport=openssl",
+    }
+    proxy.push(" ")
+    proxy.push(tr_flag)
+    let auth_flag = match opts.auth {
+        .OAuth2 => "--auth=oauth2",
+        .Adc => "--auth=adc",
+    }
+    proxy.push(" ")
+    proxy.push(auth_flag)
+    if opts.backend is .Tunnel {
+        proxy.push(" --no-public-api")
+    }
+    if opts.config_dir is .Some(cd) {
+        proxy.push(" --config-dir ")
+        proxy.push(shell_quote_arg(cd))
+    }
+    if opts.quota_project is .Some(qp) {
+        proxy.push(" --quota-project ")
+        proxy.push(shell_quote_arg(qp))
+    }
+    proxy.push(" ssh -s ")
+    proxy.push(shell_quote_arg(session_name))
+    proxy.push(" --proxy-mode")
+    if pubkey_path is .Some(pkp) {
+        proxy.push(" --pubkey ")
+        proxy.push(shell_quote_arg(pkp))
+    } else if identity_path is .Some(idp) {
+        proxy.push(" --pubkey ")
+        proxy.push(shell_quote_arg(idp))
+    }
+
+    let args: Vec<str> = [
+        "-o", "ProxyCommand=$proxy",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+    ]
+    if identity_path is .Some(idp) {
+        args.push("-i")
+        args.push(idp.clone())
+        args.push("-o")
+        args.push("IdentitiesOnly=yes")
+    }
+    args.push("root@colab")
+    for rc in remote_cmd {
+        args.push(rc.clone())
+    }
+    args
+}
+
+/// Launches OpenSSH pointing its `ProxyCommand` back at `colab-blood ssh --proxy-mode`.
+pub fn launch_interactive_ssh(
+    opts: GlobalOpts,
+    session_name: str,
+    identity_path: Option<str>,
+    pubkey_path: Option<str>,
+    remote_cmd: Vec<str>,
+) -> u8 needs { std.sys.Process } fails { SshError } {
+    let self_bin = try { std.sys.Process.self_path()? } catch {
+        err => fail SshError.Io { detail: "cannot resolve self_path: ${err.path}" },
+    }
+    let ssh_args = build_ssh_command_args(self_bin, opts, session_name, identity_path, pubkey_path, remote_cmd)
+    let cmd = std.sys.Command {
+        program: "ssh",
+        args: ssh_args,
+        cwd: "",
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        err => fail SshError.Io { detail: "failed to launch ssh: ${err.path}" },
+    }
+    match out.status {
+        .Code(c) => c,
+        .Signal(_) => 130u8,
+        .Unknown => 1u8,
+    }
+}
+
+/// Opens `/colab/ssh` WebSocket and bridges binary frames <-> `stdin`/`stdout` using `std.sys.Poll`
+/// on fd `0` so `stdin` reads never stall incoming WebSocket frames.
 pub fn run_ssh_proxy(session: SessionState, pubkey: str)
-    needs { Transport, std.sys.Stdio } fails { SshError } {
+    needs { Transport, std.sys.Stdio, std.sys.Poll } fails { SshError } {
     let valid_pub = validate_ssh_pubkey(pubkey)?
     let base = session.url.clone()
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
@@ -89,11 +230,24 @@ pub fn run_ssh_proxy(session: SessionState, pubkey: str)
     let ws = try { Transport.ws_open(url, headers, 20_000)? } catch {
         err => fail SshError.Transport { err },
     }
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        err => {
+            Transport.ws_close(ws)
+            fail SshError.Io { detail: "poll open failed: ${err.path}" }
+        },
+    }
+    let poll_events: Vec<std.sys.PollEvent> = []
+    let stdin_registered = try {
+        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+
     let in_buf = std.bytes.Bytes.with_capacity(16_384)
     let res: Result<(), SshError> = try {
         loop {
-            // Check incoming WebSocket frame with short poll slice.
-            let frame = try { Transport.ws_recv(ws, 20)? } catch {
+            // 1. Drain incoming WebSocket frame (10ms slice).
+            let frame = try { Transport.ws_recv(ws, 10)? } catch {
                 err => fail SshError.Transport { err },
             }
             match move frame {
@@ -114,7 +268,14 @@ pub fn run_ssh_proxy(session: SessionState, pubkey: str)
                 .Closed { code: _, reason: _ } => break,
                 .Timeout => (),
             }
-            // Forward stdin -> binary WebSocket frame when available.
+
+            // 2. Poll stdin (fd 0) non-blockingly so Stdio.read_in only runs when bytes are ready.
+            if stdin_registered {
+                let ready = try {
+                    std.sys.Poll.wait(mut poller, mut poll_events, .Some(5_000_000))?
+                } catch { std.sys.IoError { .. } => 0 }
+                if ready == 0 { continue }
+            }
             in_buf.clear()
             let read_res: Option<u64> = try { .Some(std.sys.Stdio.read_in(mut in_buf)?) } catch {
                 err => {
@@ -131,6 +292,8 @@ pub fn run_ssh_proxy(session: SessionState, pubkey: str)
         }
         .Ok(())
     } catch { err => .Err(err) }
+
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
     Transport.ws_close(ws)
     if res is .Err(err) { fail err }
 }

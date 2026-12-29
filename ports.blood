@@ -1,11 +1,13 @@
-/// Ports (service interfaces) and transport/secret domain types for `colab_blood`.
+/// Ports (service interfaces) and core domain types for `colab_blood`.
 ///
-/// Every Colab command depends only on `Transport` and `SecretStore` (plus `std.sys.Fs` /
-/// `std.sys.Stdio` / `std.sys.Clock` where appropriate), never on a concrete TLS backend or OS
-/// keyring tool. This lets the exact same Colab logic run over:
-/// - Option B (`--transport=pure`): Pure Blood TLS 1.3 (`http.tls.Live`)
-/// - Option A (`--transport=openssl`): Battle-tested OpenSSL 3.0+ (`tls.openssl.Live` via `OpenSslHttpTls`)
-/// - Tests (`Transport.Stub`, `SecretStore.Memory`): Zero-network deterministic doubles
+/// Architecture (Ports & Adapters):
+/// - `Transport`: HTTP REST, 1 MiB streaming `/files/` downloads, RFC 6455 `wss://` WebSockets
+///   - Option B (`--transport=pure`): `http.tls.Live` + `Transport.Live` (100% pure Blood TLS 1.3)
+///   - Option A (`--transport=openssl`): `tls.openssl.Live` + `OpenSslHttpTls` + `Transport.Live`
+///   - Tests: `Transport.Stub`
+/// - `SecretStore`: OS keyring (`SecretStore.SecretTool`) or in-memory (`SecretStore.Memory`)
+/// - `AuthProvider`: OAuth2 keyring (`AuthProvider.OAuth2Keyring`) or ADC (`AuthProvider.Adc`)
+/// - `ColabBackend`: Public API (`ColabBackend.PublicV1Beta`) or legacy tunnel (`ColabBackend.Tunnel`)
 namespace colab_blood
 
 /// Selected network TLS backend for live runs.
@@ -19,12 +21,8 @@ pub enum TransportKind {
 
 pub fn TransportKind.parse(raw: str) -> TransportKind fails { std.Malformed } {
     let s = raw.trim()
-    if s == "pure" || s == "blood" {
-        return .Pure
-    }
-    if s == "openssl" || s == "ssl" {
-        return .OpenSsl
-    }
+    if s == "pure" || s == "blood" { return .Pure }
+    if s == "openssl" || s == "ssl" { return .OpenSsl }
     fail std.Malformed { at: 0 }
 }
 
@@ -35,6 +33,41 @@ pub fn TransportKind.label(k: TransportKind) -> str {
     }
 }
 
+/// Selected authentication strategy (`--auth=oauth2|adc`).
+@derive(std.Eq, std.Show, Copy)
+pub enum AuthKind {
+    OAuth2,
+    Adc,
+}
+
+pub fn AuthKind.parse(raw: str) -> AuthKind fails { std.Malformed } {
+    let s = raw.trim()
+    if s == "oauth2" || s == "keyring" { return .OAuth2 }
+    if s == "adc" || s == "gcloud" { return .Adc }
+    fail std.Malformed { at: 0 }
+}
+
+pub fn AuthKind.label(k: AuthKind) -> str {
+    match k {
+        .OAuth2 => "oauth2 (OS keyring)",
+        .Adc => "adc (Application Default Credentials)",
+    }
+}
+
+/// Selected Colab control-plane backend (`--public-api` vs `--no-public-api`).
+@derive(std.Eq, std.Show, Copy)
+pub enum BackendKind {
+    PublicApi,
+    Tunnel,
+}
+
+pub fn BackendKind.label(k: BackendKind) -> str {
+    match k {
+        .PublicApi => "public-api (colaboratory.googleapis.com/v1beta)",
+        .Tunnel => "tunnel-api (colab.research.google.com/tun/m)",
+    }
+}
+
 /// HTTP request methods used across Colab REST and proxy endpoints.
 @derive(std.Eq, std.Show, Copy)
 pub enum HttpMethod {
@@ -42,15 +75,6 @@ pub enum HttpMethod {
     Post,
     Put,
     Delete,
-}
-
-pub fn HttpMethod.as_str(m: HttpMethod) -> str {
-    match m {
-        .Get => "GET",
-        .Post => "POST",
-        .Put => "PUT",
-        .Delete => "DELETE",
-    }
 }
 
 /// Outbound HTTP request descriptor.
@@ -220,4 +244,31 @@ pub shareable service colab_blood.SecretStore {
     fn get_secret(service_name: str, username: str) -> Option<str> fails { SecretError }
     fn set_secret(service_name: str, username: str, value: str) fails { SecretError }
     fn delete_secret(service_name: str, username: str) fails { SecretError }
+}
+
+/// Authentication provider port (`AuthProvider.OAuth2Keyring`, `AuthProvider.Adc`).
+pub service colab_blood.AuthProvider {
+    fn access_token() -> str from {} fails { AuthError }
+    fn provider_label() -> str from {}
+}
+
+/// Colab control-plane backend port (`ColabBackend.PublicV1Beta`, `ColabBackend.Tunnel`).
+pub service colab_blood.ColabBackend {
+    fn list_specs(quota_project: Option<str>) -> Vec<RuntimeSpecInfo> from {} fails { ColabError }
+    fn list_runtimes(quota_project: Option<str>) -> Vec<RemoteRuntime> from {} fails { ColabError }
+    fn get_runtime(quota_project: Option<str>, runtime_name: str) -> RemoteRuntime from {} fails { ColabError }
+    fn create_runtime(
+        quota_project: Option<str>,
+        gpu: Option<str>,
+        tpu: Option<str>,
+        high_mem: bool,
+    ) -> RemoteRuntime from {} fails { ColabError }
+    fn delete_runtime(
+        quota_project: Option<str>,
+        runtime_name: str,
+        endpoint: str,
+        url: str,
+    ) from {} fails { ColabError }
+    fn get_usage() -> UsageInfo from {} fails { ColabError }
+    fn backend_label() -> str from {}
 }

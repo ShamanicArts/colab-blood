@@ -209,12 +209,12 @@ priv fn ossl_close_conn(move c: OsslConn) needs { tls.Tls, std.sys.Net, std.sys.
         tx.clear()
         if tls.Tls.close_notify(move conn, mut tx) && tx.len() > 0 {
             let tx_b = std.bytes.Bytes.from_vec(move tx)
-            let _ = try { std.sys.Net.send_from(fd, tx_b, 0)? } catch { _ => 0 }
+            let _ = try { std.sys.Net.send_from(fd, tx_b, 0)? } catch { std.sys.IoError { .. } => 0 }
         }
     } else {
         tls.Tls.close(move conn)
     }
-    let _ = try { std.sys.Poll.close(mut poll)? } catch { _ => () }
+    let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false }
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -225,7 +225,7 @@ priv fn ossl_release_without_closing_fd(move c: OsslConn) needs { tls.Tls, std.s
         established: _, failed: _, deadline_ns: _,
     } = move c
     tls.Tls.close(move conn)
-    let _ = try { std.sys.Poll.close(mut poll)? } catch { _ => () }
+    let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false }
     let _ = std.os.into_raw(move fd)
 }
 
@@ -246,7 +246,7 @@ priv fn ossl_drive_handshake(mut c: OsslConn, limit_deadline_ns: Option<u64>) ->
             } catch {
                 err => {
                     // Best-effort flush of any fatal alert before failing.
-                    let _ = try { ossl_try_flush_tx(mut c)? } catch { _ => false }
+                    let _ = try { ossl_try_flush_tx(mut c)? } catch { std.sys.IoError { .. } => false }
                     c.failed = true
                     fail ossl_map_tls_err(err, c.server_name)
                 },
@@ -331,7 +331,7 @@ priv fn ossl_prepare_conn(
     }
     let shared_roots = std.sync.Shared.new<tls.TrustStore>(move roots)
     let raw_seed = try { std.sys.Random.bytes(32)? } catch {
-        _ => {
+        std.os.Errno { .. } => {
             std.sync.Shared.release(move shared_roots)
             fail ossl_make_err(config.server_name, .Handshake, "random seed failed")
         },
@@ -375,9 +375,9 @@ priv fn ossl_prepare_conn(
     let nb_ok = try {
         std.sys.Net.set_nonblocking(fd, true)?
         true
-    } catch { _ => false }
+    } catch { std.sys.IoError { .. } => false }
     if !nb_ok {
-        let _ = try { std.sys.Poll.close(mut poll)? } catch { _ => () }
+        let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false }
         let _ = std.os.into_raw(move fd)
         tls.Tls.close(move conn)
         fail ossl_make_err(config.server_name, .Handshake, "set_nonblocking failed")
@@ -390,9 +390,9 @@ priv fn ossl_prepare_conn(
             std.sys.Interest.of(.Readable).with(.Writable),
         )?
         true
-    } catch { _ => false }
+    } catch { std.sys.IoError { .. } => false }
     if !reg_ok {
-        let _ = try { std.sys.Poll.close(mut poll)? } catch { _ => () }
+        let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false }
         let _ = std.os.into_raw(move fd)
         tls.Tls.close(move conn)
         fail ossl_make_err(config.server_name, .Handshake, "poll register failed")
@@ -434,7 +434,7 @@ priv fn ossl_alloc_slot(
         },
     }
     let minted: Option<http.TlsStream> = std.sync.Shared.with_mutex(table, { mut t =>
-        let pop_res: Option<u32> = try { .Some(t.free_list.pop()?) } catch { _ => .None }
+        let pop_res: Option<u32> = try { .Some(t.free_list.pop()?) } catch { std.NotFound {} => .None }
         if pop_res is .Some(idx) {
             let i = idx.to_u64()
             let g = t.slots[i].gen
@@ -606,13 +606,13 @@ pub layer colab_blood.OpenSslHttpTls: http.Tls
                     tls.Tls.open_record(conn.conn, mut conn.rx, mut conn.plain, mut conn.tx)?
                 } catch {
                     err => {
-                        let _ = try { ossl_try_flush_tx(mut conn)? } catch { _ => false }
+                        let _ = try { ossl_try_flush_tx(mut conn)? } catch { std.sys.IoError { .. } => false }
                         conn.failed = true
                         fail ossl_map_tls_err(err, conn.server_name)
                     },
                 }
                 if conn.tx_at < conn.tx.len() {
-                    let _ = try { ossl_try_flush_tx(mut conn)? } catch { _ => false }
+                    let _ = try { ossl_try_flush_tx(mut conn)? } catch { std.sys.IoError { .. } => false }
                 }
                 match opened {
                     .Data => {
@@ -656,7 +656,7 @@ pub layer colab_blood.OpenSslHttpTls: http.Tls
                     break .Ok(.None)
                 }
                 if conn.tx_at < conn.tx.len() {
-                    let _ = try { ossl_try_flush_tx(mut conn)? } catch { _ => false }
+                    let _ = try { ossl_try_flush_tx(mut conn)? } catch { std.sys.IoError { .. } => false }
                 }
             }
         } catch {

@@ -70,8 +70,16 @@ priv fn stub_dispatch_request(
     })
     match move matched {
         .Some(r) => r,
-        .None => fail TransportError.Network {
-            detail: "no stub matched ${req.method.as_str()} ${req.url}",
+        .None => {
+            let mname = match req.method {
+                .Get => "GET",
+                .Post => "POST",
+                .Put => "PUT",
+                .Delete => "DELETE",
+            }
+            fail TransportError.Network {
+                detail: "no stub matched $mname ${req.url}",
+            }
         },
     }
 }

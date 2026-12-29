@@ -1,9 +1,47 @@
 /// Entry point for `colab-blood`.
 ///
-/// Selects the active TLS backend at the composition root via Blood `provide`:
-/// - `--transport=pure` (Option B, default): 100% pure Blood (`http.tls.Live`)
-/// - `--transport=openssl` (Option A): OpenSSL 3.0+ (`tls.openssl.Sys` + `tls.openssl.Live` + `OpenSslHttpTls`)
+/// Wires all 3 orthogonal ports cleanly at the composition root via Blood `provide`:
+/// 1. TLS Transport (`--transport=pure` vs `--transport=openssl`)
+/// 2. Auth Provider (`--auth=oauth2` vs `--auth=adc`)
+/// 3. Colab Backend (`--public-api` vs `--no-public-api`)
 namespace colab_blood
+
+priv fn dispatch_with_backend(parsed: ParsedCli) -> u8
+    needs {
+        Transport,
+        SecretStore,
+        AuthProvider,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Stdio,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Process,
+        std.sys.Poll,
+    } {
+    match parsed.opts.backend {
+        .PublicApi => provide { ColabBackend.PublicV1Beta } { dispatch_cli(parsed) },
+        .Tunnel => provide { ColabBackend.Tunnel } { dispatch_cli(parsed) },
+    }
+}
+
+priv fn dispatch_with_auth(parsed: ParsedCli) -> u8
+    needs {
+        Transport,
+        SecretStore,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Stdio,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Process,
+        std.sys.Poll,
+    } {
+    match parsed.opts.auth {
+        .OAuth2 => provide { AuthProvider.OAuth2Keyring } { dispatch_with_backend(parsed) },
+        .Adc => provide { AuthProvider.Adc } { dispatch_with_backend(parsed) },
+    }
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -28,7 +66,7 @@ pub fn main() -> u8 {
                 Transport.Live,
                 SecretStore.SecretTool,
             } {
-                dispatch_cli(parsed)
+                dispatch_with_auth(parsed)
             },
             .OpenSsl => provide {
                 http.DnsLookup,
@@ -38,7 +76,7 @@ pub fn main() -> u8 {
                 Transport.Live,
                 SecretStore.SecretTool,
             } {
-                dispatch_cli(parsed)
+                dispatch_with_auth(parsed)
             },
         }
     }

@@ -1,13 +1,16 @@
-/// OAuth2 credential storage, automatic refresh, and `whoami` via `Authorization: Bearer`.
+/// Authentication adapters (`AuthProvider.OAuth2Keyring`, `AuthProvider.Adc`),
+/// OAuth2 login/logout flows, and `whoami` via `Authorization: Bearer`.
 ///
-/// Shares the exact keyring entry (`google-colab-cli` / `oauth_token`) with Python
-/// `google-colab-cli` so existing accounts work immediately with zero re-login.
+/// Shares the exact keyring entry (`google-colab-cli` / `oauth_token`) with `google-colab-cli`,
+/// and also supports `--auth=adc` reading `GOOGLE_APPLICATION_CREDENTIALS` or
+/// `~/.config/gcloud/application_default_credentials.json` directly with zero `gcloud` subprocess latency.
 namespace colab_blood
 
 pub const KEYRING_SERVICE: str = "google-colab-cli"
 pub const KEYRING_USERNAME: str = "oauth_token"
 pub const DEFAULT_TOKEN_URI: str = "https://oauth2.googleapis.com/token"
 pub const TOKENINFO_URL: str = "https://oauth2.googleapis.com/tokeninfo"
+pub const REMOTE_REDIRECT_URI: str = "https://sdk.cloud.google.com/applicationdefaultauthcode.html"
 
 /// Refresh tokens proactively 2 minutes before expiry.
 priv const EXPIRY_SKEW_SECS: i64 = 120
@@ -43,8 +46,8 @@ pub enum AuthError {
 
 pub fn AuthError.describe(err: AuthError) -> str {
     match err {
-        .NotLoggedIn => "not logged in (no OAuth token in keyring under google-colab-cli/oauth_token; run `colab login` first)",
-        .BadTokenJson { detail } => "corrupt OAuth token in keyring: $detail",
+        .NotLoggedIn => "not logged in (no OAuth token in keyring under google-colab-cli/oauth_token; run `colab-blood login --client-secrets <file>` or `colab login`, or use `--auth=adc`)",
+        .BadTokenJson { detail } => "corrupt OAuth/ADC credentials: $detail",
         .RefreshFailed { detail } => "OAuth token refresh failed: $detail",
         .Secret { err: s } => s.describe(),
         .Transport { err: t } => t.describe(),
@@ -118,8 +121,44 @@ pub fn is_token_expired(expiry_opt: Option<str>, now: std.time.Timestamp) -> boo
         .None => return true,
     }
     if exp_str.trim().is_empty() { return true }
-    let exp_ts = try { std.time.parse_rfc3339(exp_str)? } catch { _ => return true }
+    let exp_ts = try { std.time.parse_rfc3339(exp_str)? } catch { std.Malformed { .. } => return true }
     now.ns + EXPIRY_SKEW_SECS * 1_000_000_000 >= exp_ts.ns
+}
+
+priv struct RefreshParams {
+    token_uri: str,
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+}
+
+priv fn exchange_refresh_token(p: RefreshParams) -> (str, i64) needs { Transport } fails { AuthError } {
+    let form: str = ""
+    form.push("client_id=")
+    std.url.encode_form(mut form, p.client_id)
+    form.push("&client_secret=")
+    std.url.encode_form(mut form, p.client_secret)
+    form.push("&refresh_token=")
+    std.url.encode_form(mut form, p.refresh_token)
+    form.push("&grant_type=refresh_token")
+
+    let req = HttpRequest.post_form(p.token_uri, form)
+        .with_header("Accept", "application/json")
+        .with_timeout(30_000, 30_000)
+    let resp = try { Transport.request(req)? } catch {
+        err => fail AuthError.Transport { err },
+    }
+    if !resp.is_ok() {
+        fail AuthError.RefreshFailed { detail: "HTTP ${resp.status}: ${resp.text()}" }
+    }
+    let cur = std.json.Cursor.new(resp.body.view_of())
+    try {
+        let a = cur.field("access_token")?.as_str()?
+        let e = cur.i64_or("expires_in", 3600)?
+        (a, e)
+    } catch {
+        err => fail AuthError.RefreshFailed { detail: "bad token response JSON: ${err.format()}" },
+    }
 }
 
 /// Loads the OAuth token from `SecretStore` and refreshes it via Google's OAuth2 token endpoint
@@ -143,34 +182,14 @@ pub fn get_valid_access_token() -> str
         fail AuthError.RefreshFailed { detail: "access token expired and no refresh_token stored" }
     }
     if tok.client_id.is_empty() || tok.client_secret.is_empty() {
-        fail AuthError.RefreshFailed { detail: "keyring OAuth token missing client_id/client_secret; re-authenticate with `colab login`" }
+        fail AuthError.RefreshFailed { detail: "keyring OAuth token missing client_id/client_secret; re-authenticate with `colab-blood login` or `colab login`" }
     }
-    let form: str = ""
-    form.push("client_id=")
-    std.url.encode_form(mut form, tok.client_id)
-    form.push("&client_secret=")
-    std.url.encode_form(mut form, tok.client_secret)
-    form.push("&refresh_token=")
-    std.url.encode_form(mut form, tok.refresh_token)
-    form.push("&grant_type=refresh_token")
-
-    let req = HttpRequest.post_form(tok.token_uri, form)
-        .with_header("Accept", "application/json")
-        .with_timeout(30_000, 30_000)
-    let resp = try { Transport.request(req)? } catch {
-        err => fail AuthError.Transport { err },
-    }
-    if !resp.is_ok() {
-        fail AuthError.RefreshFailed { detail: "HTTP ${resp.status}: ${resp.text()}" }
-    }
-    let cur = std.json.Cursor.new(resp.body.view_of())
-    let (new_access, expires_in): (str, i64) = try {
-        let a = cur.field("access_token")?.as_str()?
-        let e = cur.i64_or("expires_in", 3600)?
-        (a, e)
-    } catch {
-        err => fail AuthError.RefreshFailed { detail: "bad token response JSON: ${err.format()}" },
-    }
+    let (new_access, expires_in) = exchange_refresh_token(RefreshParams {
+        token_uri: tok.token_uri.clone(),
+        client_id: tok.client_id.clone(),
+        client_secret: tok.client_secret.clone(),
+        refresh_token: tok.refresh_token.clone(),
+    })?
     let new_exp = std.time.Timestamp { ns: now.ns + expires_in * 1_000_000_000 }
     tok.token = new_access.clone()
     tok.expiry = .Some(std.time.format_rfc3339(new_exp))
@@ -181,10 +200,138 @@ pub fn get_valid_access_token() -> str
     new_access
 }
 
-/// Fetches identity for the active OAuth token via `Authorization: Bearer` header (never URL query!).
-pub fn fetch_whoami(access_token: str) -> WhoAmI
-    needs { Transport }
+/// Resolves the ADC file path (`GOOGLE_APPLICATION_CREDENTIALS` or gcloud well-known path).
+pub fn resolve_adc_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("GOOGLE_APPLICATION_CREDENTIALS") is .Some(p) && !p.is_empty() {
+        return p
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".config/gcloud/application_default_credentials.json")
+}
+
+/// Exchanges a user ADC JSON file (`type == "authorized_user"`) for a fresh access token directly
+/// over `Transport` (zero `gcloud` subprocess spawn overhead).
+pub fn get_adc_access_token() -> str
+    needs { Transport, std.sys.Fs, std.sys.Env }
     fails { AuthError } {
+    let path = resolve_adc_path()
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail AuthError.NotLoggedIn,
+        std.Malformed { .. } => fail AuthError.BadTokenJson { detail: "ADC file $path is not UTF-8" },
+    }
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let (cred_type, cid, csec, rtok, turi): (str, str, str, str, str) = try {
+        let ct = cur.str_or("type", "")?
+        let id = cur.str_or("client_id", "")?
+        let sec = cur.str_or("client_secret", "")?
+        let rt = cur.str_or("refresh_token", "")?
+        let tu = cur.str_or("token_uri", DEFAULT_TOKEN_URI)?
+        (ct, id, sec, rt, tu)
+    } catch {
+        err => fail AuthError.BadTokenJson { detail: "invalid ADC JSON ($path): ${err.format()}" },
+    }
+    if cred_type != "authorized_user" {
+        fail AuthError.RefreshFailed { detail: "unsupported ADC credential type '$cred_type' in $path (only authorized_user is supported natively)" }
+    }
+    if cid.is_empty() || csec.is_empty() || rtok.is_empty() {
+        fail AuthError.BadTokenJson { detail: "ADC file $path missing client_id, client_secret, or refresh_token" }
+    }
+    let (access, _) = exchange_refresh_token(RefreshParams {
+        token_uri: turi,
+        client_id: cid,
+        client_secret: csec,
+        refresh_token: rtok,
+    })?
+    access
+}
+
+/// Builds the Google OAuth2 authorization URL for `colab-blood login`.
+pub fn build_oauth_authorize_url(client_id: str, redirect_uri: str) -> str {
+    let scopes = "openid https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/drive.file"
+    let out: str = "https://accounts.google.com/o/oauth2/auth?response_type=code&access_type=offline&prompt=consent&client_id="
+    std.url.encode_form(mut out, client_id)
+    out.push("&redirect_uri=")
+    std.url.encode_form(mut out, redirect_uri)
+    out.push("&scope=")
+    std.url.encode_form(mut out, scopes)
+    out
+}
+
+pub struct OAuthLoginParams {
+    pub client_id: str,
+    pub client_secret: str,
+    pub redirect_uri: str,
+    pub auth_code: str,
+}
+
+/// Exchanges an authorization code for OAuth2 tokens and stores them in `SecretStore`.
+pub fn complete_oauth_login(p: OAuthLoginParams) -> OAuthToken
+    needs { Transport, SecretStore, std.sys.Clock } fails { AuthError } {
+    let form: str = "grant_type=authorization_code&code="
+    std.url.encode_form(mut form, p.auth_code.trim())
+    form.push("&client_id=")
+    std.url.encode_form(mut form, p.client_id)
+    form.push("&client_secret=")
+    std.url.encode_form(mut form, p.client_secret)
+    form.push("&redirect_uri=")
+    std.url.encode_form(mut form, p.redirect_uri)
+
+    let req = HttpRequest.post_form(DEFAULT_TOKEN_URI, form)
+        .with_header("Accept", "application/json")
+        .with_timeout(30_000, 30_000)
+    let resp = try { Transport.request(req)? } catch {
+        err => fail AuthError.Transport { err },
+    }
+    if !resp.is_ok() {
+        fail AuthError.RefreshFailed { detail: "OAuth code exchange HTTP ${resp.status}: ${resp.text()}" }
+    }
+    let cur = std.json.Cursor.new(resp.body.view_of())
+    let (access, refresh, expires_in): (str, str, i64) = try {
+        let a = cur.field("access_token")?.as_str()?
+        let r = cur.str_or("refresh_token", "")?
+        let e = cur.i64_or("expires_in", 3600)?
+        (a, r, e)
+    } catch {
+        err => fail AuthError.BadTokenJson { detail: err.format() },
+    }
+    let now = std.sys.Clock.wall()
+    let exp = std.time.Timestamp { ns: now.ns + expires_in * 1_000_000_000 }
+    let tok = OAuthToken {
+        token: access,
+        refresh_token: refresh,
+        token_uri: DEFAULT_TOKEN_URI,
+        client_id: p.client_id.clone(),
+        client_secret: p.client_secret.clone(),
+        expiry: .Some(std.time.format_rfc3339(exp)),
+        scopes: [
+            "openid",
+            "https://www.googleapis.com/auth/userinfo.profile",
+            "https://www.googleapis.com/auth/userinfo.email",
+            "https://www.googleapis.com/auth/cloud-platform",
+            "https://www.googleapis.com/auth/colaboratory",
+            "https://www.googleapis.com/auth/drive.file",
+        ],
+    }
+    let encoded = encode_oauth_token_json(tok)
+    try { SecretStore.set_secret(KEYRING_SERVICE, KEYRING_USERNAME, encoded)? } catch {
+        err => fail AuthError.Secret { err },
+    }
+    tok
+}
+
+/// Removes the stored OAuth2 token from `SecretStore`.
+pub fn oauth_logout() needs { SecretStore } fails { AuthError } {
+    try { SecretStore.delete_secret(KEYRING_SERVICE, KEYRING_USERNAME)? } catch {
+        err => fail AuthError.Secret { err },
+    }
+}
+
+/// Fetches identity for the active OAuth token via `Authorization: Bearer` header (never URL query!).
+pub fn fetch_whoami() -> WhoAmI
+    needs { AuthProvider, Transport }
+    fails { AuthError } {
+    let access_token = AuthProvider.access_token()?
     let req = HttpRequest.get(TOKENINFO_URL)
         .with_header("Authorization", "Bearer $access_token")
         .with_header("Accept", "application/json")
@@ -203,5 +350,29 @@ pub fn fetch_whoami(access_token: str) -> WhoAmI
         WhoAmI { email, expires_in, scope }
     } catch {
         err => fail AuthError.BadTokenJson { detail: err.format() },
+    }
+}
+
+/// Default `AuthProvider` reading/refreshing OAuth2 tokens in the OS keyring.
+pub layer colab_blood.AuthProvider.OAuth2Keyring: AuthProvider
+    needs { SecretStore, Transport, std.sys.Clock } {
+    fn access_token() -> str fails { AuthError } {
+        get_valid_access_token()?
+    }
+
+    fn provider_label() -> str {
+        "oauth2 (OS keyring)"
+    }
+}
+
+/// Application Default Credentials (`--auth=adc`) `AuthProvider` layer.
+pub layer colab_blood.AuthProvider.Adc: AuthProvider
+    needs { Transport, std.sys.Fs, std.sys.Env } {
+    fn access_token() -> str fails { AuthError } {
+        get_adc_access_token()?
+    }
+
+    fn provider_label() -> str {
+        "adc (Application Default Credentials)"
     }
 }

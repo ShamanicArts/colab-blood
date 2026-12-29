@@ -1,11 +1,9 @@
-/// Google Colab Public API (`colaboratory.googleapis.com`) & CCU Usage client.
+/// Google Colab control-plane backend adapters:
+/// - `ColabBackend.PublicV1Beta` (`colaboratory.googleapis.com/v1beta`, default)
+/// - `ColabBackend.Tunnel` (`colab.research.google.com/tun/m`, `--no-public-api` fallback)
 ///
-/// Implements the clean Public API surface without any of the Python CLI's bugs:
-/// - Explicit `NO_RUNTIMES` (capacity) vs `TOO_MANY_ACTIVE_RUNTIMES` (concurrency cap) distinction
-/// - Explicit HTTP `429` rate-limit handling with `Retry-After`
-/// - Rejects `--gpu` + `--tpu` simultaneously
-/// - Rejects duplicate active session names
-/// - `stop --all` kills both local tracked sessions and remote orphaned runtimes
+/// Both implement `service ColabBackend`, so every CLI command is completely decoupled from
+/// API version bumps (`v1beta` -> `v1`) or tunnel vs Public API routing.
 namespace colab_blood
 
 pub const COLAB_PUBLIC_API: str = "https://colaboratory.googleapis.com"
@@ -43,9 +41,11 @@ pub struct UsageInfo {
 @derive(std.Eq, std.Show)
 pub enum ColabError {
     BadArgs { detail: str },
+    Auth { err: AuthError },
     TooManyAssignments { detail: str },
     NoCapacity { detail: str },
     RateLimited { retry_after: Option<str>, detail: str },
+    AntiAbuseDenied { detail: str },
     ApiError { status: u16, detail: str },
     BadResponse { detail: str },
     Timeout { detail: str },
@@ -55,6 +55,7 @@ pub enum ColabError {
 pub fn ColabError.describe(err: ColabError) -> str {
     match err {
         .BadArgs { detail } => "invalid arguments: $detail",
+        .Auth { err: a } => a.describe(),
         .TooManyAssignments { detail } => "concurrent runtime limit reached: $detail",
         .NoCapacity { detail } => "no GPU/runtime capacity available right now: $detail",
         .RateLimited { retry_after, detail } => {
@@ -64,6 +65,7 @@ pub fn ColabError.describe(err: ColabError) -> str {
                 "rate limited (HTTP 429; Public API allows 2 CreateRuntime/min): $detail"
             }
         },
+        .AntiAbuseDenied { detail } => "Colab denied runtime assignment (outcome: 5 anti-abuse; not retrying): $detail",
         .ApiError { status, detail } => "Colab API error (HTTP $status): $detail",
         .BadResponse { detail } => "unexpected API response: $detail",
         .Timeout { detail } => "timed out: $detail",
@@ -92,7 +94,6 @@ pub fn random_uuid_v4() -> str needs { std.sys.Random } fails { ColabError } {
     b[6] = (b[6] & 0x0fu8) | 0x40u8
     b[8] = (b[8] & 0x3fu8) | 0x80u8
     let hex = std.enc.hex_str(b)
-    // 8-4-4-4-12
     let out: str = ""
     out.push(hex[0..8])
     out.push("-")
@@ -104,6 +105,33 @@ pub fn random_uuid_v4() -> str needs { std.sys.Random } fails { ColabError } {
     out.push("-")
     out.push(hex[20..32])
     out
+}
+
+/// Converts a UUID string into Colab's 44-char web-safe notebook hash (`nbh`) for `/tun/m/assign`.
+pub fn uuid_to_colab_nbh(uuid_str: str) -> str {
+    let out = uuid_str.replace("-", "_")
+    while out.len() < 44 {
+        out.push(".")
+    }
+    out
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 { b.push_byte(ch + 32u8) } else { b.push_byte(ch) }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 97u8 && ch <= 122u8 { b.push_byte(ch - 32u8) } else { b.push_byte(ch) }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
 }
 
 priv fn add_public_headers(
@@ -147,38 +175,38 @@ pub fn map_public_shape(raw: str) -> str {
 
 priv fn parse_runtime_cursor(cur: std.json.Cursor) -> RemoteRuntime fails { std.json.Bad } {
     let name = cur.str_or("name", "")?
-    let mut_endpoint: str = ""
-    let mut_url: str = ""
-    let mut_token: str = ""
-    let mut_exp: str = ""
+    let ep: str = ""
+    let url: str = ""
+    let tok: str = ""
+    let exp: str = ""
     if cur.opt_field("connectionInfo")? is .Some(ci) {
-        mut_endpoint = ci.str_or("endpoint", "")?
-        mut_url = ci.str_or("url", "")?
-        mut_token = ci.str_or("token", "")?
-        mut_exp = ci.str_or("expireTime", "")?
+        ep = ci.str_or("endpoint", "")?
+        url = ci.str_or("url", "")?
+        tok = ci.str_or("token", "")?
+        exp = ci.str_or("expireTime", "")?
     }
-    let mut_var: str = "DEFAULT"
-    let mut_acc: str = "NONE"
-    let mut_shape: str = "STANDARD"
+    let var_s: str = "DEFAULT"
+    let acc_s: str = "NONE"
+    let shape_s: str = "STANDARD"
     if cur.opt_field("runtimeSpec")? is .Some(rs) {
-        mut_var = map_public_variant(rs.str_or("variant", "")?)
-        mut_acc = rs.str_or("accelerator", "NONE")?
-        mut_shape = map_public_shape(rs.str_or("shape", "")?)
+        var_s = map_public_variant(rs.str_or("variant", "")?)
+        acc_s = rs.str_or("accelerator", "NONE")?
+        shape_s = map_public_shape(rs.str_or("shape", "")?)
     }
     RemoteRuntime {
         name,
-        endpoint: mut_endpoint,
-        url: mut_url,
-        token: mut_token,
-        expire_time: mut_exp,
-        variant: mut_var,
-        accelerator: mut_acc,
-        shape: mut_shape,
+        endpoint: ep,
+        url,
+        token: tok,
+        expire_time: exp,
+        variant: var_s,
+        accelerator: acc_s,
+        shape: shape_s,
     }
 }
 
 /// Fetches account CCU balance and active usage rate from `GET /tun/m/ccu-info?authuser=0`.
-pub fn fetch_usage(access_token: str) -> UsageInfo
+pub fn fetch_usage_with_token(access_token: str) -> UsageInfo
     needs { Transport } fails { ColabError } {
     let url = "$COLAB_TUNNEL_DOMAIN/tun/m/ccu-info?authuser=0"
     let req = HttpRequest.get(url)
@@ -202,8 +230,7 @@ pub fn fetch_usage(access_token: str) -> UsageInfo
     }
 }
 
-/// Lists available runtime specs from `GET /v1beta/runtimespecs`.
-pub fn list_runtime_specs(access_token: str, quota_project: Option<str>) -> Vec<RuntimeSpecInfo>
+pub fn public_list_specs(access_token: str, quota_project: Option<str>) -> Vec<RuntimeSpecInfo>
     needs { Transport } fails { ColabError } {
     let url = "$COLAB_PUBLIC_API/v1beta/runtimespecs"
     let req = add_public_headers(HttpRequest.get(url).with_timeout(25_000, 25_000), access_token, quota_project)
@@ -245,8 +272,7 @@ pub fn list_runtime_specs(access_token: str, quota_project: Option<str>) -> Vec<
     out
 }
 
-/// Lists active runtimes from `GET /v1beta/runtimes`.
-pub fn list_remote_runtimes(access_token: str, quota_project: Option<str>) -> Vec<RemoteRuntime>
+pub fn public_list_runtimes(access_token: str, quota_project: Option<str>) -> Vec<RemoteRuntime>
     needs { Transport } fails { ColabError } {
     let url = "$COLAB_PUBLIC_API/v1beta/runtimes"
     let req = add_public_headers(HttpRequest.get(url).with_timeout(25_000, 25_000), access_token, quota_project)
@@ -273,8 +299,7 @@ pub fn list_remote_runtimes(access_token: str, quota_project: Option<str>) -> Ve
     out
 }
 
-/// Fetches a single runtime by resource name (`runtimes/<id>` or `<id>`).
-pub fn get_remote_runtime(access_token: str, quota_project: Option<str>, runtime_name: str) -> RemoteRuntime
+pub fn public_get_runtime(access_token: str, quota_project: Option<str>, runtime_name: str) -> RemoteRuntime
     needs { Transport } fails { ColabError } {
     let target = if runtime_name.starts_with("runtimes/") {
         runtime_name.clone()
@@ -294,8 +319,7 @@ pub fn get_remote_runtime(access_token: str, quota_project: Option<str>, runtime
     }
 }
 
-/// Deletes a runtime via `DELETE /v1beta/runtimes/{id}?allowMissing=true`.
-pub fn delete_remote_runtime(access_token: str, quota_project: Option<str>, runtime_name: str)
+pub fn public_delete_runtime(access_token: str, quota_project: Option<str>, runtime_name: str)
     needs { Transport } fails { ColabError } {
     let target = if runtime_name.starts_with("runtimes/") {
         runtime_name.clone()
@@ -310,36 +334,19 @@ pub fn delete_remote_runtime(access_token: str, quota_project: Option<str>, runt
     let _ = check_http_response(resp)?
 }
 
-priv fn ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let ch = s.byte(i)
-        if ch >= 65u8 && ch <= 90u8 { b.push_byte(ch + 32u8) } else { b.push_byte(ch) }
-    }
-    try { b.to_str()? } catch { _ => s.clone() }
-}
-
-priv fn ascii_upper(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let ch = s.byte(i)
-        if ch >= 97u8 && ch <= 122u8 { b.push_byte(ch - 32u8) } else { b.push_byte(ch) }
-    }
-    try { b.to_str()? } catch { _ => s.clone() }
-}
-
 priv fn classify_operation_error(
     op_cur: std.json.Cursor,
     runtime_id: str,
     access_token: str,
     quota_project: Option<str>,
 ) -> Option<RemoteRuntime> needs { Transport } fails { ColabError } {
-    let err_cur = match (try { op_cur.opt_field("error")? } catch { _ => .None }) {
+    let err_opt: Option<std.json.Cursor> = try { op_cur.opt_field("error")? } catch { std.json.Bad { .. } => .None }
+    let err_cur = match err_opt {
         .Some(c) => c,
         .None => return .None,
     }
-    let code = try { err_cur.i64_or("code", 13)? } catch { _ => 13 }
-    let msg = try { err_cur.str_or("message", "runtime creation failed")? } catch { _ => "runtime creation failed" }
+    let code = try { err_cur.i64_or("code", 13)? } catch { std.json.Bad { .. } => 13 }
+    let msg = try { err_cur.str_or("message", "runtime creation failed")? } catch { std.json.Bad { .. } => "runtime creation failed" }
     let has_no_runtimes: bool = false
     let _ = try {
         if err_cur.opt_field("details")? is .Some(det) {
@@ -354,11 +361,11 @@ priv fn classify_operation_error(
                 }
             }
         }
-    } catch { _ => () }
+        true
+    } catch { std.json.Bad { .. } => false }
     let msg_lower = ascii_lower(msg)
     if code == 6 {
-        // ALREADY_EXISTS: reconcile via GET /v1beta/runtimes/{id}
-        return .Some(get_remote_runtime(access_token, quota_project, "runtimes/$runtime_id")?)
+        return .Some(public_get_runtime(access_token, quota_project, "runtimes/$runtime_id")?)
     }
     if code == 9 {
         if has_no_runtimes || msg_lower.contains("resource_exhausted") {
@@ -380,8 +387,7 @@ priv fn classify_operation_error(
     fail ColabError.ApiError { status, detail: msg }
 }
 
-/// Provisions a new runtime via Public API (`POST /v1beta/runtimes` + `operations:wait?timeout=30s`).
-pub fn create_remote_runtime(
+pub fn public_create_runtime(
     access_token: str,
     quota_project: Option<str>,
     gpu: Option<str>,
@@ -468,5 +474,304 @@ pub fn create_remote_runtime(
             err => fail ColabError.Transport { err },
         }
         op_body = check_http_response(wait_resp)?
+    }
+}
+
+/// Checks if a legacy tunnel `/tun/m/assign` response contains anti-abuse `outcome: 5` (fail-closed!).
+pub fn is_tunnel_outcome_5(body: str) -> bool {
+    let compact = body.replace(" ", "").replace("\n", "").replace("\t", "")
+    compact.contains("\"outcome\":5")
+}
+
+/// Legacy tunnel API (`colab.research.google.com/tun/m/`) implementation for `--no-public-api`.
+pub fn tunnel_list_runtimes(access_token: str) -> Vec<RemoteRuntime>
+    needs { Transport } fails { ColabError } {
+    let url = "$COLAB_TUNNEL_DOMAIN/tun/m/assignments?authuser=0"
+    let req = HttpRequest.get(url)
+        .with_header("Authorization", "Bearer $access_token")
+        .with_header("Accept", "application/json")
+        .with_header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+        .with_timeout(25_000, 25_000)
+    let resp = try { Transport.request(req)? } catch {
+        err => fail ColabError.Transport { err },
+    }
+    let body = check_http_response(resp)?
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<RemoteRuntime> = []
+    try {
+        if cur.opt_field("assignments")? is .Some(arr) {
+            let it = arr
+            loop {
+                match it.next_elem()? {
+                    .Some(elem) => {
+                        let ep = elem.str_or("endpoint", "")?
+                        let acc = elem.str_or("accelerator", "NONE")?
+                        let vcode = elem.i64_or("variant", 0)?
+                        let var_s = if vcode == 1 { "GPU" } else if vcode == 2 { "TPU" } else { "DEFAULT" }
+                        let scode = elem.i64_or("machineShape", 0)?
+                        let shape_s = if scode == 1 { "HIGH_RAM" } else { "STANDARD" }
+                        let url_s: str = ""
+                        let tok_s: str = ""
+                        if elem.opt_field("runtimeProxyInfo")? is .Some(pi) {
+                            url_s = pi.str_or("url", "")?
+                            tok_s = pi.str_or("token", "")?
+                        }
+                        out.push(RemoteRuntime {
+                            name: "",
+                            endpoint: ep,
+                            url: url_s,
+                            token: tok_s,
+                            expire_time: "",
+                            variant: var_s,
+                            accelerator: acc,
+                            shape: shape_s,
+                        })
+                    },
+                    .None => break,
+                }
+            }
+        }
+    } catch {
+        err => fail ColabError.BadResponse { detail: err.format() },
+    }
+    out
+}
+
+pub fn tunnel_create_runtime(
+    access_token: str,
+    gpu: Option<str>,
+    tpu: Option<str>,
+    high_mem: bool,
+) -> RemoteRuntime needs { Transport, std.sys.Random } fails { ColabError } {
+    if gpu is .Some(_) && tpu is .Some(_) {
+        fail ColabError.BadArgs { detail: "cannot specify both --gpu and --tpu" }
+    }
+    let nbh = uuid_to_colab_nbh(random_uuid_v4()?)
+    let q: str = "nbh=$nbh&authuser=0"
+    if gpu is .Some(g) {
+        q.push("&variant=GPU&accelerator=")
+        q.push(ascii_upper(g))
+    } else if tpu is .Some(t) {
+        q.push("&variant=TPU&accelerator=")
+        q.push(ascii_upper(t))
+    }
+    if high_mem {
+        q.push("&shape=hm")
+    }
+    let assign_url = "$COLAB_TUNNEL_DOMAIN/tun/m/assign?$q"
+    let get_req = HttpRequest.get(assign_url)
+        .with_header("Authorization", "Bearer $access_token")
+        .with_header("Accept", "application/json")
+        .with_header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+        .with_timeout(30_000, 30_000)
+    let get_resp = try { Transport.request(get_req)? } catch {
+        err => fail ColabError.Transport { err },
+    }
+    let get_body = check_http_response(get_resp)?
+    let get_bytes = std.bytes.of_str(get_body)
+    let get_cur = std.json.Cursor.new(get_bytes.view_of())
+
+    // If GET already returned a live assignment with runtimeProxyInfo, use it directly.
+    let existing_pi: Option<std.json.Cursor> = try { get_cur.opt_field("runtimeProxyInfo")? } catch { std.json.Bad { .. } => .None }
+    let final_body: str = if existing_pi is .Some(_) {
+        get_body
+    } else {
+        let xsrf = try { get_cur.field("token")?.as_str()? } catch {
+            err => fail ColabError.BadResponse { detail: "missing XSRF token from /tun/m/assign: ${err.format()}" },
+        }
+        let post_req = HttpRequest.post_json(assign_url, "{}")
+            .with_header("Authorization", "Bearer $access_token")
+            .with_header("Accept", "application/json")
+            .with_header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+            .with_header("X-Goog-Colab-Token", xsrf)
+            .with_timeout(60_000, 60_000)
+        let post_resp = try { Transport.request(post_req)? } catch {
+            err => fail ColabError.Transport { err },
+        }
+        let post_text = strip_xssi_prefix(post_resp.text())
+        if is_tunnel_outcome_5(post_text) {
+            fail ColabError.AntiAbuseDenied { detail: post_text }
+        }
+        if post_resp.status == 412u16 {
+            fail ColabError.TooManyAssignments { detail: post_text }
+        }
+        check_http_response(post_resp)?
+    }
+    if is_tunnel_outcome_5(final_body) {
+        fail ColabError.AntiAbuseDenied { detail: final_body }
+    }
+    let fb = std.bytes.of_str(final_body)
+    let fcur = std.json.Cursor.new(fb.view_of())
+    try {
+        let ep = fcur.str_or("endpoint", "")?
+        let pi = fcur.field("runtimeProxyInfo")?
+        let url_s = pi.field("url")?.as_str()?
+        let tok_s = pi.field("token")?.as_str()?
+        let var_s = if gpu is .Some(_) { "GPU" } else if tpu is .Some(_) { "TPU" } else { "DEFAULT" }
+        let acc_s = match gpu {
+            .Some(g) => ascii_upper(g),
+            .None => match tpu {
+                .Some(t) => ascii_upper(t),
+                .None => "NONE",
+            },
+        }
+        let shape_s = if high_mem { "HIGH_RAM" } else { "STANDARD" }
+        RemoteRuntime {
+            name: "",
+            endpoint: ep,
+            url: url_s,
+            token: tok_s,
+            expire_time: "",
+            variant: var_s,
+            accelerator: acc_s,
+            shape: shape_s,
+        }
+    } catch {
+        err => fail ColabError.BadResponse { detail: err.format() },
+    }
+}
+
+pub fn tunnel_delete_runtime(access_token: str, endpoint: str)
+    needs { Transport } fails { ColabError } {
+    if endpoint.is_empty() {
+        fail ColabError.BadArgs { detail: "cannot unassign tunnel runtime without endpoint" }
+    }
+    let url = "$COLAB_TUNNEL_DOMAIN/tun/m/unassign/$endpoint?authuser=0"
+    let get_req = HttpRequest.get(url)
+        .with_header("Authorization", "Bearer $access_token")
+        .with_header("Accept", "application/json")
+        .with_header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+        .with_timeout(20_000, 20_000)
+    let get_resp = try { Transport.request(get_req)? } catch {
+        err => fail ColabError.Transport { err },
+    }
+    let get_body = check_http_response(get_resp)?
+    let gb = std.bytes.of_str(get_body)
+    let gcur = std.json.Cursor.new(gb.view_of())
+    let xsrf = try { gcur.field("token")?.as_str()? } catch {
+        err => fail ColabError.BadResponse { detail: "missing XSRF token for unassign: ${err.format()}" },
+    }
+    let post_req = HttpRequest.post_json(url, "{}")
+        .with_header("Authorization", "Bearer $access_token")
+        .with_header("Accept", "application/json")
+        .with_header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+        .with_header("X-Goog-Colab-Token", xsrf)
+        .with_timeout(20_000, 20_000)
+    let post_resp = try { Transport.request(post_req)? } catch {
+        err => fail ColabError.Transport { err },
+    }
+    let _ = check_http_response(post_resp)?
+}
+
+/// Primary `ColabBackend` talking to `colaboratory.googleapis.com/v1beta`.
+pub layer colab_blood.ColabBackend.PublicV1Beta: ColabBackend
+    needs { AuthProvider, Transport, std.sys.Random } {
+    fn list_specs(quota_project: Option<str>) -> Vec<RuntimeSpecInfo> fails { ColabError } {
+        let tok = try { AuthProvider.access_token()? } catch { err => fail ColabError.Auth { err } }
+        public_list_specs(tok, quota_project)?
+    }
+
+    fn list_runtimes(quota_project: Option<str>) -> Vec<RemoteRuntime> fails { ColabError } {
+        let tok = try { AuthProvider.access_token()? } catch { err => fail ColabError.Auth { err } }
+        public_list_runtimes(tok, quota_project)?
+    }
+
+    fn get_runtime(quota_project: Option<str>, runtime_name: str) -> RemoteRuntime fails { ColabError } {
+        let tok = try { AuthProvider.access_token()? } catch { err => fail ColabError.Auth { err } }
+        public_get_runtime(tok, quota_project, runtime_name)?
+    }
+
+    fn create_runtime(
+        quota_project: Option<str>,
+        gpu: Option<str>,
+        tpu: Option<str>,
+        high_mem: bool,
+    ) -> RemoteRuntime fails { ColabError } {
+        let tok = try { AuthProvider.access_token()? } catch { err => fail ColabError.Auth { err } }
+        public_create_runtime(tok, quota_project, gpu, tpu, high_mem)?
+    }
+
+    fn delete_runtime(
+        quota_project: Option<str>,
+        runtime_name: str,
+        endpoint: str,
+        _url: str,
+    ) fails { ColabError } {
+        let tok = try { AuthProvider.access_token()? } catch { err => fail ColabError.Auth { err } }
+        let target = if !runtime_name.is_empty() { runtime_name } else { endpoint }
+        public_delete_runtime(tok, quota_project, target)?
+    }
+
+    fn get_usage() -> UsageInfo fails { ColabError } {
+        let tok = try { AuthProvider.access_token()? } catch { err => fail ColabError.Auth { err } }
+        fetch_usage_with_token(tok)?
+    }
+
+    fn backend_label() -> str {
+        "public-api (colaboratory.googleapis.com/v1beta)"
+    }
+}
+
+/// Legacy `ColabBackend` talking to `colab.research.google.com/tun/m` (`--no-public-api`).
+pub layer colab_blood.ColabBackend.Tunnel: ColabBackend
+    needs { AuthProvider, Transport, std.sys.Random } {
+    fn list_specs(_quota_project: Option<str>) -> Vec<RuntimeSpecInfo> fails { ColabError } {
+        fail ColabError.BadArgs { detail: "`specs` requires the Public API (drop --no-public-api)" }
+    }
+
+    fn list_runtimes(_quota_project: Option<str>) -> Vec<RemoteRuntime> fails { ColabError } {
+        let tok = try { AuthProvider.access_token()? } catch { err => fail ColabError.Auth { err } }
+        tunnel_list_runtimes(tok)?
+    }
+
+    fn get_runtime(_quota_project: Option<str>, runtime_name: str) -> RemoteRuntime fails { ColabError } {
+        let tok = try { AuthProvider.access_token()? } catch { err => fail ColabError.Auth { err } }
+        let all = tunnel_list_runtimes(tok)?
+        for rt in all {
+            if rt.endpoint == runtime_name || rt.name == runtime_name {
+                return rt.clone()
+            }
+        }
+        fail ColabError.ApiError { status: 404u16, detail: "tunnel runtime '$runtime_name' not found" }
+    }
+
+    fn create_runtime(
+        _quota_project: Option<str>,
+        gpu: Option<str>,
+        tpu: Option<str>,
+        high_mem: bool,
+    ) -> RemoteRuntime fails { ColabError } {
+        let tok = try { AuthProvider.access_token()? } catch { err => fail ColabError.Auth { err } }
+        tunnel_create_runtime(tok, gpu, tpu, high_mem)?
+    }
+
+    fn delete_runtime(
+        _quota_project: Option<str>,
+        _runtime_name: str,
+        endpoint: str,
+        url: str,
+    ) fails { ColabError } {
+        let tok = try { AuthProvider.access_token()? } catch { err => fail ColabError.Auth { err } }
+        let ep = endpoint.clone()
+        if ep.is_empty() && !url.is_empty() {
+            let all = tunnel_list_runtimes(tok)?
+            for rt in all {
+                if rt.url == url && !rt.endpoint.is_empty() {
+                    ep = rt.endpoint.clone()
+                    break
+                }
+            }
+        }
+        tunnel_delete_runtime(tok, ep)?
+    }
+
+    fn get_usage() -> UsageInfo fails { ColabError } {
+        let tok = try { AuthProvider.access_token()? } catch { err => fail ColabError.Auth { err } }
+        fetch_usage_with_token(tok)?
+    }
+
+    fn backend_label() -> str {
+        "tunnel-api (colab.research.google.com/tun/m)"
     }
 }

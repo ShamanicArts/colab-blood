@@ -1,4 +1,4 @@
-/// Jupyter Kernel REST & Wire v5 WebSocket client (`exec`, `run`, kernel lifecycle).
+/// Jupyter Kernel REST & Wire v5 WebSocket client (`exec`, `run`, `restart-kernel`, lifecycle).
 ///
 /// Works over BOTH Pure Blood TLS and OpenSSL 3.0+ TLS through `service Transport`.
 /// Features:
@@ -6,7 +6,8 @@
 /// - Live streaming stdout/stderr output
 /// - Proper `SystemExit` exit code propagation
 /// - Safe `--env KEY=VALUE` injection without ever writing secrets to disk
-/// - Clean unattached kernel shutdown (`DELETE /api/kernels/{id}`)
+/// - Clean unattached kernel shutdown (`DELETE /api/kernels/{id}`) and `restart_kernel`
+/// - First-class `KernelHooks` (explicit `colab_request` and `input_request` handling — zero monkeypatching)
 namespace colab_blood
 
 @derive(std.Eq, std.Show)
@@ -16,6 +17,26 @@ pub struct ExecResult {
     pub stderr: str,
     pub error_name: Option<str> = .None,
     pub error_value: Option<str> = .None,
+    pub colab_requests: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct ExecuteRequestParams {
+    pub msg_id: str,
+    pub session_id: str,
+    pub date_rfc3339: str,
+    pub code: str,
+    pub allow_stdin: bool = false,
+}
+
+/// Explicit kernel execution options (replaces monkeypatching WebSocket handlers).
+@derive(std.Eq, std.Show)
+pub struct KernelExecOptions {
+    pub idle_timeout_secs: u64 = 0,
+    pub stream_to_stdio: bool = true,
+    pub allow_stdin: bool = false,
+    /// Optional canned stdin answer (for automated prompts / tests) when `allow_stdin` is true.
+    pub stdin_reply: Option<str> = .None,
 }
 
 @derive(std.Eq, std.Show)
@@ -85,6 +106,27 @@ pub fn ensure_kernel(mut session: SessionState) -> bool
     true
 }
 
+/// Restarts the active kernel in-place (`POST /api/kernels/{id}/restart`).
+pub fn restart_kernel(session: SessionState) needs { Transport } fails { KernelError } {
+    let kid = match session.kernel_id {
+        .Some(k) if !k.is_empty() => k,
+        _ => fail KernelError.BadResponse { detail: "session has no active kernel_id to restart" },
+    }
+    let base = session.url.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let url = "$base/api/kernels/$kid/restart"
+    let req = HttpRequest.post_json(url, "{}")
+        .with_header("X-Colab-Runtime-Proxy-Token", session.token)
+        .with_header("X-Colab-Client-Agent", COLAB_CLIENT_AGENT)
+        .with_timeout(30_000, 30_000)
+    let resp = try { Transport.request(req)? } catch {
+        err => fail KernelError.Transport { err },
+    }
+    if !resp.is_ok() {
+        fail KernelError.ApiError { status: resp.status, detail: resp.text() }
+    }
+}
+
 /// Deletes a remote kernel directly over REST (`DELETE /api/kernels/{id}`), even when unattached.
 pub fn delete_kernel(session: SessionState) needs { Transport } fails { KernelError } {
     let kid = match session.kernel_id {
@@ -131,15 +173,15 @@ pub fn wrap_code_with_env(code: str, env_vars: Vec<(str, str)>) -> str {
     out
 }
 
-pub fn build_execute_request_json(msg_id: str, session_id: str, date_rfc3339: str, code: str) -> str {
+pub fn build_execute_request_json(params: ExecuteRequestParams) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("header")
     w.begin_object()
-    w.field_str("msg_id", msg_id)
-    w.field_str("session", session_id)
+    w.field_str("msg_id", params.msg_id)
+    w.field_str("session", params.session_id)
     w.field_str("username", "colab")
-    w.field_str("date", date_rfc3339)
+    w.field_str("date", params.date_rfc3339)
     w.field_str("msg_type", "execute_request")
     w.field_str("version", "5.3")
     w.end_object()
@@ -151,13 +193,13 @@ pub fn build_execute_request_json(msg_id: str, session_id: str, date_rfc3339: st
     w.end_object()
     w.key("content")
     w.begin_object()
-    w.field_str("code", code)
+    w.field_str("code", params.code)
     w.field_bool("silent", false)
     w.field_bool("store_history", true)
     w.key("user_expressions")
     w.begin_object()
     w.end_object()
-    w.field_bool("allow_stdin", false)
+    w.field_bool("allow_stdin", params.allow_stdin)
     w.field_bool("stop_on_error", true)
     w.end_object()
     w.field_str("channel", "shell")
@@ -165,11 +207,62 @@ pub fn build_execute_request_json(msg_id: str, session_id: str, date_rfc3339: st
     w.finish()
 }
 
+pub struct InputReplyParams {
+    pub msg_id: str,
+    pub parent_header_raw: str,
+    pub session_id: str,
+    pub date_rfc3339: str,
+    pub value: str,
+}
+
+pub fn build_input_reply_json(p: InputReplyParams) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("header")
+    w.begin_object()
+    w.field_str("msg_id", p.msg_id)
+    w.field_str("session", p.session_id)
+    w.field_str("username", "colab")
+    w.field_str("date", p.date_rfc3339)
+    w.field_str("msg_type", "input_reply")
+    w.field_str("version", "5.3")
+    w.end_object()
+    let _ = try {
+        w.field_raw("parent_header", p.parent_header_raw)?
+        true
+    } catch {
+        std.json.Bad { .. } => {
+            w.key("parent_header")
+            w.begin_object()
+            w.end_object()
+            false
+        },
+    }
+    w.key("metadata")
+    w.begin_object()
+    w.end_object()
+    w.key("content")
+    w.begin_object()
+    w.field_str("status", "ok")
+    w.field_str("value", p.value)
+    w.end_object()
+    w.field_str("channel", "stdin")
+    w.end_object()
+    w.finish()
+}
+
+priv fn json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
 /// Parses CPython `SystemExit` evalue (`"0"`, `"42"`, `""`, or non-integer -> 1).
 pub fn parse_system_exit_code(evalue: str) -> u8 {
     let s = evalue.trim()
     if s.is_empty() || s == "None" { return 0u8 }
-    let parsed: Option<i64> = try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
     match parsed {
         .Some(n) => {
             if n <= 0 { 0u8 } else if n > 255 { 1u8 } else { n.to_u8() }
@@ -202,15 +295,36 @@ priv fn extract_jupyter_json(frame: WsFrame) -> Option<str> {
     }
 }
 
+priv fn write_stdout_quiet(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn write_stderr_quiet(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(s).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_stdin_line() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let _ = try {
+        let _ = std.sys.Stdio.read_in(mut buf)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.text.from_utf8_lossy(buf.view_of()).trim()
+}
+
 /// Executes Python `code` on the session's Jupyter kernel over `wss://.../api/kernels/{id}/channels`,
-/// streaming output to `Stdio` when `stream_to_stdio` is `true`, and honoring `idle_timeout_secs`
-/// (`0` = wait indefinitely).
-pub fn execute_on_kernel(
+/// supporting streaming stdout/stderr, idle timeouts, `colab_request` capture, and `input_request`.
+pub fn execute_on_kernel_with_options(
     session: SessionState,
     code: str,
     env_vars: Vec<(str, str)>,
-    idle_timeout_secs: u64,
-    stream_to_stdio: bool,
+    exec_opts: KernelExecOptions,
 ) -> ExecResult needs { Transport, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { KernelError } {
     let kid = match session.kernel_id {
         .Some(k) if !k.is_empty() => k,
@@ -218,9 +332,21 @@ pub fn execute_on_kernel(
     }
     let sid = match session.session_id {
         .Some(s) if !s.is_empty() => s,
-        _ => try { random_uuid_v4()? } catch { _ => "colab-blood-session" },
+        _ => try { random_uuid_v4()? } catch {
+            ColabError.Transport { .. } | ColabError.BadArgs { .. } | ColabError.Auth { .. }
+            | ColabError.TooManyAssignments { .. } | ColabError.NoCapacity { .. }
+            | ColabError.RateLimited { .. } | ColabError.AntiAbuseDenied { .. }
+            | ColabError.ApiError { .. } | ColabError.BadResponse { .. }
+            | ColabError.Timeout { .. } => "colab-blood-session",
+        },
     }
-    let msg_id = try { random_uuid_v4()? } catch { _ => "colab-blood-msg" }
+    let msg_id = try { random_uuid_v4()? } catch {
+        ColabError.Transport { .. } | ColabError.BadArgs { .. } | ColabError.Auth { .. }
+        | ColabError.TooManyAssignments { .. } | ColabError.NoCapacity { .. }
+        | ColabError.RateLimited { .. } | ColabError.AntiAbuseDenied { .. }
+        | ColabError.ApiError { .. } | ColabError.BadResponse { .. }
+        | ColabError.Timeout { .. } => "colab-blood-msg",
+    }
     let wss_base = https_to_wss(session.url)
     let ws_url = "$wss_base/api/kernels/$kid/channels?session_id=$sid&colab-runtime-proxy-token=${session.token}"
     let headers: Vec<(str, str)> = [
@@ -233,7 +359,13 @@ pub fn execute_on_kernel(
 
     let final_code = wrap_code_with_env(code, env_vars)
     let date_str = std.time.format_rfc3339(std.sys.Clock.wall())
-    let req_json = build_execute_request_json(msg_id, sid, date_str, final_code)
+    let req_json = build_execute_request_json(ExecuteRequestParams {
+        msg_id: msg_id.clone(),
+        session_id: sid.clone(),
+        date_rfc3339: date_str,
+        code: final_code,
+        allow_stdin: exec_opts.allow_stdin,
+    })
 
     let send_res: Result<(), TransportError> = try {
         Transport.ws_send_text(ws, req_json, 15_000)?
@@ -246,20 +378,21 @@ pub fn execute_on_kernel(
 
     let out_stdout: str = ""
     let out_stderr: str = ""
+    let colab_requests: Vec<str> = []
     let exit_code: u8 = 0u8
     let err_name: Option<str> = .None
     let err_value: Option<str> = .None
     let got_reply: bool = false
     let got_idle: bool = false
     let last_activity_ns: u64 = std.sys.Clock.now()
-    let idle_limit_ns: u64 = idle_timeout_secs * 1_000_000_000
+    let idle_limit_ns: u64 = exec_opts.idle_timeout_secs * 1_000_000_000
 
     let loop_res: Result<(), KernelError> = try {
         while !(got_reply && got_idle) {
             if idle_limit_ns > 0 {
                 let now = std.sys.Clock.now()
                 if now >= last_activity_ns && (now - last_activity_ns) >= idle_limit_ns {
-                    fail KernelError.Timeout { detail: "no kernel output for ${idle_timeout_secs}s" }
+                    fail KernelError.Timeout { detail: "no kernel output for ${exec_opts.idle_timeout_secs}s" }
                 }
             }
             let frame = try { Transport.ws_recv(ws, 1_000)? } catch {
@@ -267,10 +400,10 @@ pub fn execute_on_kernel(
             }
             match frame {
                 .Timeout => continue,
-                .Closed { code, reason } => {
+                .Closed { code: close_code, reason } => {
                     if got_reply { break }
                     fail KernelError.Transport {
-                        err: .Closed { detail: "kernel WebSocket closed ($code: $reason)" },
+                        err: .Closed { detail: "kernel WebSocket closed ($close_code: $reason)" },
                     }
                 },
                 other => {
@@ -281,59 +414,85 @@ pub fn execute_on_kernel(
                     }
                     let raw = std.bytes.of_str(json_text)
                     let cur = std.json.Cursor.new(raw.view_of())
-                    let parent_id: str = try {
-                        if cur.opt_field("parent_header")? is .Some(ph) {
-                            ph.str_or("msg_id", "")?
-                        } else {
-                            ""
-                        }
-                    } catch { _ => "" }
+                    let msg_type_opt: Option<str> = match json_opt_str(cur, "msg_type") {
+                        .Some(t) if !t.is_empty() => .Some(t),
+                        _ => {
+                            let hd_opt: Option<std.json.Cursor> = try { cur.opt_field("header")? } catch { std.json.Bad { .. } => .None }
+                            match hd_opt {
+                                .Some(hd) => json_opt_str(hd, "msg_type"),
+                                .None => .None,
+                            }
+                        },
+                    }
+                    let msg_type = msg_type_opt ?? ""
+
+                    // Capture Colab-specific control messages (`colab_request`, e.g. Drive auth).
+                    if msg_type == "colab_request" {
+                        last_activity_ns = std.sys.Clock.now()
+                        colab_requests.push(json_text.clone())
+                        continue
+                    }
+
+                    let ph_opt: Option<std.json.Cursor> = try { cur.opt_field("parent_header")? } catch { std.json.Bad { .. } => .None }
+                    let parent_id = match ph_opt {
+                        .Some(ph) => json_opt_str(ph, "msg_id") ?? "",
+                        .None => "",
+                    }
                     if parent_id != msg_id { continue }
 
                     last_activity_ns = std.sys.Clock.now()
-                    let msg_type: str = try {
-                        let top_t = cur.str_or("msg_type", "")?
-                        if !top_t.is_empty() {
-                            top_t
-                        } else if cur.opt_field("header")? is .Some(hd) {
-                            hd.str_or("msg_type", "")?
-                        } else {
-                            ""
-                        }
-                    } catch { _ => "" }
-
-                    let content_opt: Option<std.json.Cursor> = try { cur.opt_field("content")? } catch { _ => .None }
+                    let content_opt: Option<std.json.Cursor> = try { cur.opt_field("content")? } catch { std.json.Bad { .. } => .None }
                     if content_opt is .Some(c) {
-                        if msg_type == "stream" {
-                            let sname = try { c.str_or("name", "stdout")? } catch { _ => "stdout" }
-                            let stext = try { c.str_or("text", "")? } catch { _ => "" }
+                        if msg_type == "input_request" && exec_opts.allow_stdin {
+                            let prompt = json_opt_str(c, "prompt") ?? ""
+                            if !prompt.is_empty() && exec_opts.stream_to_stdio {
+                                write_stdout_quiet(prompt)
+                            }
+                            let answer = match exec_opts.stdin_reply {
+                                .Some(v) => v.clone(),
+                                .None => read_stdin_line(),
+                            }
+                            let hdr_raw = try {
+                                if cur.opt_field("header")? is .Some(hcur) {
+                                    std.text.from_utf8_lossy(hcur.raw()?)
+                                } else { "{}" }
+                            } catch { std.json.Bad { .. } => "{}" }
+                            let reply_id = "reply-${std.sys.Clock.now()}"
+                            let reply_date = std.time.format_rfc3339(std.sys.Clock.wall())
+                            let reply_json = build_input_reply_json(InputReplyParams {
+                                msg_id: reply_id,
+                                parent_header_raw: hdr_raw,
+                                session_id: sid.clone(),
+                                date_rfc3339: reply_date,
+                                value: answer,
+                            })
+                            try { Transport.ws_send_text(ws, reply_json, 15_000)? } catch {
+                                err => fail KernelError.Transport { err },
+                            }
+                        } else if msg_type == "stream" {
+                            let sname = json_opt_str(c, "name") ?? "stdout"
+                            let stext = json_opt_str(c, "text") ?? ""
                             if sname == "stderr" {
                                 out_stderr.push(stext)
-                                if stream_to_stdio {
-                                    let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(stext).view_of())? } catch { _ => () }
-                                }
+                                if exec_opts.stream_to_stdio { write_stderr_quiet(stext) }
                             } else {
                                 out_stdout.push(stext)
-                                if stream_to_stdio {
-                                    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(stext).view_of())? } catch { _ => () }
-                                }
+                                if exec_opts.stream_to_stdio { write_stdout_quiet(stext) }
                             }
                         } else if msg_type == "execute_result" || msg_type == "display_data" {
                             let plain_opt: Option<str> = try {
                                 if c.opt_field("data")? is .Some(d) {
                                     d.opt_str("text/plain")?
                                 } else { .None }
-                            } catch { _ => .None }
+                            } catch { std.json.Bad { .. } => .None }
                             if plain_opt is .Some(pt) && !pt.is_empty() {
                                 let line = "$pt\n"
                                 out_stdout.push(line)
-                                if stream_to_stdio {
-                                    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { _ => () }
-                                }
+                                if exec_opts.stream_to_stdio { write_stdout_quiet(line) }
                             }
                         } else if msg_type == "error" {
-                            let en = try { c.str_or("ename", "Error")? } catch { _ => "Error" }
-                            let ev = try { c.str_or("evalue", "")? } catch { _ => "" }
+                            let en = json_opt_str(c, "ename") ?? "Error"
+                            let ev = json_opt_str(c, "evalue") ?? ""
                             err_name = .Some(en.clone())
                             err_value = .Some(ev.clone())
                             if en == "SystemExit" {
@@ -354,21 +513,18 @@ pub fn execute_on_kernel(
                                             }
                                         }
                                     }
-                                } catch { _ => () }
-                                if tb_text.is_empty() {
-                                    tb_text = "$en: $ev\n"
-                                }
+                                    true
+                                } catch { std.json.Bad { .. } => false }
+                                if tb_text.is_empty() { tb_text = "$en: $ev\n" }
                                 out_stderr.push(tb_text)
-                                if stream_to_stdio {
-                                    let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(tb_text).view_of())? } catch { _ => () }
-                                }
+                                if exec_opts.stream_to_stdio { write_stderr_quiet(tb_text) }
                             }
                         } else if msg_type == "execute_reply" {
                             got_reply = true
-                            let st = try { c.str_or("status", "ok")? } catch { _ => "ok" }
+                            let st = json_opt_str(c, "status") ?? "ok"
                             if st == "error" && exit_code == 0u8 {
-                                let en = try { c.str_or("ename", "Error")? } catch { _ => "Error" }
-                                let ev = try { c.str_or("evalue", "")? } catch { _ => "" }
+                                let en = json_opt_str(c, "ename") ?? "Error"
+                                let ev = json_opt_str(c, "evalue") ?? ""
                                 if en == "SystemExit" {
                                     exit_code = parse_system_exit_code(ev)
                                 } else {
@@ -380,7 +536,7 @@ pub fn execute_on_kernel(
                                 }
                             }
                         } else if msg_type == "status" {
-                            let ex_st = try { c.str_or("execution_state", "")? } catch { _ => "" }
+                            let ex_st = json_opt_str(c, "execution_state") ?? ""
                             if ex_st == "idle" {
                                 got_idle = true
                             }
@@ -393,14 +549,29 @@ pub fn execute_on_kernel(
     } catch { err => .Err(err) }
 
     Transport.ws_close(ws)
-    if loop_res is .Err(err) {
-        fail err
-    }
+    if loop_res is .Err(err) { fail err }
     ExecResult {
         exit_code,
         stdout: out_stdout,
         stderr: out_stderr,
         error_name: err_name,
         error_value: err_value,
+        colab_requests,
     }
+}
+
+/// Convenience wrapper for non-interactive streaming execution.
+pub fn execute_on_kernel(
+    session: SessionState,
+    code: str,
+    env_vars: Vec<(str, str)>,
+    idle_timeout_secs: u64,
+    stream_to_stdio: bool,
+) -> ExecResult needs { Transport, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { KernelError } {
+    execute_on_kernel_with_options(
+        session,
+        code,
+        env_vars,
+        KernelExecOptions { idle_timeout_secs, stream_to_stdio },
+    )?
 }

@@ -63,12 +63,20 @@ priv fn build_http_request(req: HttpRequest) -> http.ClientRequest fails { Trans
         })
     // Disable transparent gzip so Google APIs and /files/ stream exact bytes cleanly.
     creq = try { creq.with_header("Accept-Encoding", "identity")? } catch {
-        _ => fail TransportError.InvalidUrl { detail: "failed to set Accept-Encoding" },
+        err => {
+            let d: str = ""
+            err.show(mut d)
+            fail TransportError.InvalidUrl { detail: "failed to set Accept-Encoding: $d" }
+        },
     }
     for h in req.headers {
         let (k, v) = h
         creq = try { creq.with_header(k, v)? } catch {
-            _ => fail TransportError.InvalidUrl { detail: "invalid header: $k" },
+            err => {
+                let d: str = ""
+                err.show(mut d)
+                fail TransportError.InvalidUrl { detail: "invalid header '$k': $d" }
+            },
         }
     }
     if req.body.len() > 0 {
@@ -195,7 +203,7 @@ priv fn dial_tcp_host(host: str, port: u16, timeout_ms: u64) -> std.os.Fd
         if addr_str.contains(":") { continue }
         let sock_addr_res: Option<std.sys.SocketAddr> = try {
             .Some(std.sys.SocketAddr.parse_ip(addr_str, port)?)
-        } catch { _ => .None }
+        } catch { std.Malformed { .. } => .None }
         if sock_addr_res is .Some(sa) {
             let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
                 .Ok(std.sys.Net.connect(sa, .Some(timeout_ts))?)
@@ -210,7 +218,7 @@ priv fn dial_tcp_host(host: str, port: u16, timeout_ms: u64) -> std.os.Fd
         if !addr_str.contains(":") { continue }
         let sock_addr_res: Option<std.sys.SocketAddr> = try {
             .Some(std.sys.SocketAddr.parse_ip(addr_str, port)?)
-        } catch { _ => .None }
+        } catch { std.Malformed { .. } => .None }
         if sock_addr_res is .Some(sa) {
             let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
                 .Ok(std.sys.Net.connect(sa, .Some(timeout_ts))?)
@@ -226,7 +234,7 @@ priv fn dial_tcp_host(host: str, port: u16, timeout_ms: u64) -> std.os.Fd
 
 priv fn ws_reverse_append(move batch: Vec<http.WsEvent>, mut dst: Vec<http.WsEvent>) {
     while batch.len() > 0 {
-        let popped: Option<http.WsEvent> = try { .Some(batch.pop()?) } catch { _ => .None }
+        let popped: Option<http.WsEvent> = try { .Some(batch.pop()?) } catch { std.NotFound {} => .None }
         if popped is .Some(ev) { dst.push(move ev) }
     }
 }
@@ -282,7 +290,7 @@ pub layer colab_blood.Transport.Live: Transport
         }
         let status = stream.status()
         if status < 200u16 || status >= 300u16 {
-            let err_body = try { stream.read_all_text()? } catch { _ => "" }
+            let err_body = try { stream.read_all_text()? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => "HTTP $status" }
             http.HttpStream.close(move stream)
             fail TransportError.HttpStatus { status, body: err_body }
         }
@@ -324,7 +332,7 @@ pub layer colab_blood.Transport.Live: Transport
         let close_ok = try {
             std.sys.Fs.close(move fd)?
             true
-        } catch { _ => false }
+        } catch { std.sys.IoError { .. } => false }
         match move loop_res {
             .Ok(()) => {
                 if !close_ok {
@@ -338,7 +346,7 @@ pub layer colab_blood.Transport.Live: Transport
                 }
             },
             .Err(err) => {
-                let _ = try { std.sys.Fs.remove(dest_part_path)? } catch { _ => () }
+                let _ = try { std.sys.Fs.remove(dest_part_path)?; true } catch { std.sys.IoError { .. } => false }
                 fail err
             },
         }
@@ -434,7 +442,7 @@ pub layer colab_blood.Transport.Live: Transport
                 }
             }
             ws_reverse_append(move batch, mut conn.pending)
-            let first: Option<http.WsEvent> = try { .Some(conn.pending.pop()?) } catch { _ => .None }
+            let first: Option<http.WsEvent> = try { .Some(conn.pending.pop()?) } catch { std.NotFound {} => .None }
             match move first {
                 .Some(.Opened { protocol: _ }) => .Ok(()),
                 _ => fail TransportError.WsProtocol { detail: "WebSocket upgrade did not open" },
@@ -539,7 +547,7 @@ pub layer colab_blood.Transport.Live: Transport
         let res: Result<WsFrame, TransportError> = try {
             loop {
                 if conn.pending.len() > 0 {
-                    let ev_opt: Option<http.WsEvent> = try { .Some(conn.pending.pop()?) } catch { _ => .None }
+                    let ev_opt: Option<http.WsEvent> = try { .Some(conn.pending.pop()?) } catch { std.NotFound {} => .None }
                     match move ev_opt {
                         .Some(.Message(.Text(s))) => break .Ok(.Text(s)),
                         .Some(.Message(.Binary(b))) => break .Ok(.Binary(b)),
@@ -612,10 +620,29 @@ pub layer colab_blood.Transport.Live: Transport
                 let _ = try {
                     if conn.client.phase() is .Open {
                         let mask = random_bytes_arr4()?
-                        let _ = try { conn.client.close(http.WsClose.normal(), mask)? } catch { _ => () }
-                        let _ = try { ws_flush_client_tx(mut conn, ws_deadline_ns(1_000))? } catch { _ => () }
+                        let _ = try { conn.client.close(http.WsClose.normal(), mask)?; true } catch {
+                            http.WsError.BadUrl { .. } | http.WsError.BadHeader { .. } | http.WsError.BadUpgrade { .. }
+                            | http.WsError.BadAcceptKey | http.WsError.HeaderTooLarge { .. }
+                            | http.WsError.MaskedServerFrame | http.WsError.FragmentedControl
+                            | http.WsError.ControlTooLarge { .. } | http.WsError.UnexpectedContinuation
+                            | http.WsError.InterleavedDataFrame | http.WsError.InvalidUtf8
+                            | http.WsError.TooLarge { .. } | http.WsError.MalformedFrame
+                            | http.WsError.InvalidState => false,
+                        }
+                        let _ = try { ws_flush_client_tx(mut conn, ws_deadline_ns(1_000))?; true } catch {
+                            TransportError.InvalidUrl { .. } | TransportError.Dns { .. } | TransportError.Network { .. }
+                            | TransportError.Tls { .. } | TransportError.Timeout { .. } | TransportError.Io { .. }
+                            | TransportError.WsProtocol { .. } | TransportError.Closed { .. }
+                            | TransportError.HttpStatus { .. } => false,
+                        }
                     }
-                } catch { _ => () }
+                    true
+                } catch {
+                    TransportError.InvalidUrl { .. } | TransportError.Dns { .. } | TransportError.Network { .. }
+                    | TransportError.Tls { .. } | TransportError.Timeout { .. } | TransportError.Io { .. }
+                    | TransportError.WsProtocol { .. } | TransportError.Closed { .. }
+                    | TransportError.HttpStatus { .. } => false,
+                }
                 let LiveWsConn { tls_stream, .. } = move conn
                 http.Tls.close(move tls_stream)
             }

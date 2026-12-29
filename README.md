@@ -1,24 +1,20 @@
 # colab-blood
 
-Native, zero-slop Google Colab CLI written in **Blood 0.0.26** using Ports & Adapters (`service` + `layer`), sharing existing OS keyring credentials (`google-colab-cli` / `oauth_token`) and `~/.config/colab-cli/{settings,sessions}.json`.
+Native, zero-slop Google Colab CLI written in **Blood 0.0.26** using Ports & Adapters (`service` + `layer`), sharing existing OS keyring credentials (`google-colab-cli` / `oauth_token`) and `~/.config/colab-cli/{settings,sessions}.json` losslessly (preserving unknown upstream fields).
 
-> **Status:** Early alpha / work in progress. Tested live on Linux x86_64 against Google Colab Public API, Jupyter WebSockets, and streaming `/files/` downloads on both Pure Blood TLS 1.3 and OpenSSL 3.0+ TLS 1.3. Browser OAuth login flow (`colab login`) and full-duplex interactive SSH proxy are not yet complete — authenticate once with `google-colab-cli` and `colab-blood` reuses and refreshes the OS keyring token directly.
+> **Status:** Early alpha / active development (`0.2.0-blood`). Live-verified on Linux x86_64 against Google Colab Public API, Jupyter WebSockets, streaming `/files/` downloads, chunked 1 MiB uploads, `attach`, `restart-kernel`, and automatic proxy token refresh on both Pure Blood TLS 1.3 and OpenSSL 3.0+ TLS 1.3.
 
-## Architecture (Ports & Adapters)
+## Architecture (3 Orthogonal Ports & Adapters Axes)
 
-Every command (`whoami`, `usage`, `specs`, `sessions`, `status`, `new`, `stop`, `exec`, `run`, `ls`, `download`, `upload`, `rm`, `ssh`) runs strictly against two service ports:
-- `colab_blood.Transport` — REST JSON, streaming `/files/` downloads (1 MiB chunks + on-the-fly SHA-256 + atomic rename), and RFC 6455 `wss://` WebSockets
-- `colab_blood.SecretStore` — OS keyring (`secret-tool`) or in-memory test store
+Every command talks strictly through typed Blood service ports ([ports.blood](ports.blood)), composed in one `provide` root ([main.blood](main.blood)):
 
-`Transport.Live` runs all HTTP/1.1 streaming (`http.HttpStream`) and WebSockets (`http.WsClient`) over Blood's `service http.Tls`, making the TLS backend a single composition-root `provide` swap:
-
-| Flag / Env | Option | TLS Backend |
+| Axis | Port | Implementations |
 |---|---|---|
-| `--transport=pure` *(default)* | Option B | `http.tls.Live` — 100% pure Blood TLS 1.3 (zero C code executed) |
-| `--transport=openssl` | Option A | `tls.openssl.Sys` + `tls.openssl.Live` + `OpenSslHttpTls` — OpenSSL 3.0+ TLS 1.3 (`libssl`/`libcrypto`) |
-| `blood test` | Test Double | `Transport.Stub` + `SecretStore.Memory` + `std.sys.MemFs` (zero network) |
+| **TLS Transport** | `colab_blood.Transport` -> `http.Tls` | `--transport=pure` *(default, 100% Pure Blood TLS 1.3 via `http.tls.Live`)* · `--transport=openssl` *(OpenSSL 3.0+ TLS 1.3 via `tls.openssl.Live` + `OpenSslHttpTls`)* · `Transport.Stub` *(tests)* |
+| **Auth** | `colab_blood.AuthProvider` | `--auth=oauth2` *(default, OS keyring via `secret-tool`)* · `--auth=adc` *(reads `GOOGLE_APPLICATION_CREDENTIALS` / gcloud ADC directly with zero `gcloud` subprocess spawn)* |
+| **Control Plane** | `colab_blood.ColabBackend` | `--public-api` *(default, `colaboratory.googleapis.com/v1beta`)* · `--no-public-api` *(legacy `colab.research.google.com/tun/m` with `outcome: 5` fail-closed)* |
 
-Override via `--transport=pure|openssl` or `COLAB_BLOOD_TRANSPORT=openssl`.
+See [UPSTREAM.md](UPSTREAM.md) for the 1:1 module mapping and upstream `googlecolab/google-colab-cli` cherry-pick workflow.
 
 ## Build & Test
 
@@ -26,22 +22,27 @@ Override via `--transport=pure|openssl` or `COLAB_BLOOD_TRANSPORT=openssl`.
 export PATH="$HOME/.blood/toolchains/v0.0.26:$PATH"
 blood test
 blood check
+blood lint
 blood build colab_blood.main -o target/colab-blood
 ```
 
 ## Usage
 
 ```sh
-./target/colab-blood whoami
-./target/colab-blood --transport=openssl usage
-./target/colab-blood specs
-./target/colab-blood new --gpu L4 -s train1
-./target/colab-blood exec -s train1 "import torch; print(torch.cuda.get_device_name(0))"
-./target/colab-blood download -s train1 /content/model.gguf ./model.gguf
-./target/colab-blood stop --all
+colab-blood whoami
+colab-blood --transport=openssl usage
+colab-blood specs
+colab-blood new --gpu L4 -s train1
+colab-blood attach -s recovered            # attach an existing remote runtime
+colab-blood exec -s train1 "import torch; print(torch.cuda.get_device_name(0))"
+colab-blood restart-kernel -s train1
+colab-blood upload -s train1 ./dataset.tar /content/dataset.tar    # 1 MiB chunked streaming
+colab-blood download -s train1 /content/model.gguf ./model.gguf    # 1 MiB streaming + SHA-256
+colab-blood ssh -s train1 -- nvidia-smi                            # OpenSSH over /colab/ssh
+colab-blood stop --all                                             # stops sessions tracked in active config-dir
+colab-blood stop --all --orphans                                   # also sweeps remote untracked runtimes
 ```
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
-

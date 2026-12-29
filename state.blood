@@ -4,7 +4,9 @@
 /// - Atomic + durable 0600 writes via `std.sys.Fs.write` (temp sibling + fsync + rename).
 /// - Exclusive file locking via `std.sys.Fs.lock_path` on `.lock` sibling.
 /// - Per-entry corrupt session isolation (one mangled entry never wipes surviving sessions).
-/// - Strict path-traversal validation on session names (`safe_session_name`).
+/// - Lossless unknown-field preservation (`extra_json`) so future `google-colab-cli` schema
+///   additions survive round-trips intact.
+/// - Strict path-traversal validation on session names.
 namespace colab_blood
 
 @derive(std.Eq, std.Show)
@@ -29,6 +31,9 @@ pub struct SessionState {
     pub machine_shape: str = "STANDARD",
     pub kernel_id: Option<str> = .None,
     pub session_id: Option<str> = .None,
+    /// Unknown JSON fields preserved verbatim (`(key, raw_json)`) for two-way interop with
+    /// upstream `google-colab-cli` (e.g., `last_execution`, `running`, or future fields).
+    pub extra_json: Vec<(str, str)> = [],
 }
 
 @derive(std.Eq, std.Show)
@@ -67,22 +72,29 @@ pub fn validate_session_name(name: str) -> str fails { StateError } {
     name.clone()
 }
 
+priv fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
 pub fn load_settings(config_dir: str) -> Settings needs { std.sys.Fs } {
     let path = std.path.join(config_dir, "settings.json")
-    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
-    let text = match text_opt {
+    let text = match read_optional_text(path) {
         .Some(t) => t,
         .None => return Settings {},
     }
     if text.trim().is_empty() {
         return Settings {}
     }
-    let cur = std.json.Cursor.new(std.bytes.of_str(text).view_of())
-    let use_pub = try { cur.bool_or("use_public_api", true)? } catch { _ => true }
-    let pub_sup = try { cur.opt_bool("public_api_supported")? } catch { _ => .None }
-    let tun_sup = try { cur.opt_bool("tunnel_api_supported")? } catch { _ => .None }
-    let qp = try { cur.opt_str("quota_project")? } catch { _ => .None }
-    let upd = try { cur.bool_or("enable_update_check", false)? } catch { _ => false }
+    let raw = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let use_pub = try { cur.bool_or("use_public_api", true)? } catch { std.json.Bad { .. } => true }
+    let pub_sup = try { cur.opt_bool("public_api_supported")? } catch { std.json.Bad { .. } => .None }
+    let tun_sup = try { cur.opt_bool("tunnel_api_supported")? } catch { std.json.Bad { .. } => .None }
+    let qp = try { cur.opt_str("quota_project")? } catch { std.json.Bad { .. } => .None }
+    let upd = try { cur.bool_or("enable_update_check", false)? } catch { std.json.Bad { .. } => false }
     Settings {
         use_public_api: use_pub,
         public_api_supported: pub_sup,
@@ -90,6 +102,20 @@ pub fn load_settings(config_dir: str) -> Settings needs { std.sys.Fs } {
         quota_project: qp,
         enable_update_check: upd,
     }
+}
+
+priv fn is_known_session_field(key: str) -> bool {
+    key == "name"
+        || key == "token"
+        || key == "url"
+        || key == "endpoint"
+        || key == "runtime_name"
+        || key == "token_expires_at"
+        || key == "variant"
+        || key == "accelerator"
+        || key == "machine_shape"
+        || key == "kernel_id"
+        || key == "session_id"
 }
 
 priv fn parse_one_session(cur: std.json.Cursor, fallback_key: str) -> Option<SessionState> {
@@ -105,6 +131,22 @@ priv fn parse_one_session(cur: std.json.Cursor, fallback_key: str) -> Option<Ses
         let machine_shape = cur.str_or("machine_shape", "STANDARD")?
         let kernel_id = cur.opt_str("kernel_id")?
         let session_id = cur.opt_str("session_id")?
+
+        let extra: Vec<(str, str)> = []
+        let scan = cur
+        loop {
+            match scan.next_field()? {
+                .Some(f) => {
+                    let fk = f.key_str()?
+                    if !is_known_session_field(fk) {
+                        let raw_val = std.text.from_utf8_lossy(f.value.raw()?)
+                        extra.push((fk, raw_val))
+                    }
+                },
+                .None => break,
+            }
+        }
+
         .Some(SessionState {
             name,
             token,
@@ -117,9 +159,10 @@ priv fn parse_one_session(cur: std.json.Cursor, fallback_key: str) -> Option<Ses
             machine_shape,
             kernel_id,
             session_id,
+            extra_json: extra,
         })
     } catch {
-        _ => .None,
+        std.json.Bad { .. } => .None,
     }
 }
 
@@ -142,8 +185,9 @@ pub fn parse_sessions_json(text: str) -> Map<str, SessionState> {
                 .None => break,
             }
         }
+        true
     } catch {
-        _ => (),
+        std.json.Bad { .. } => false,
     }
     out
 }
@@ -188,41 +232,28 @@ pub fn encode_sessions_json(sessions: Map<str, SessionState>) -> str {
                 w.key("session_id")
                 w.null()
             }
+            for pair in st.extra_json {
+                let (ek, eraw) = pair
+                let _ = try {
+                    w.field_raw(ek, eraw)?
+                    true
+                } catch {
+                    std.json.Bad { .. } => false,
+                }
+            }
             w.end_object()
         }
     }
     w.end_object()
     let compact = w.finish()
-    try { std.json.format_pretty(compact)? } catch { _ => compact }
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
 }
 
 pub fn load_sessions(config_dir: str) -> Map<str, SessionState> needs { std.sys.Fs } {
     let path = std.path.join(config_dir, "sessions.json")
-    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
-    match text_opt {
+    match read_optional_text(path) {
         .Some(text) => parse_sessions_json(text),
         .None => Map.new(),
-    }
-}
-
-pub fn save_sessions(config_dir: str, sessions: Map<str, SessionState>)
-    needs { std.sys.Fs } fails { StateError } {
-    try { std.sys.Fs.make_dir_all(config_dir)? } catch {
-        err => fail StateError.Io { detail: "mkdir $config_dir: ${err.path}" },
-    }
-    let path = std.path.join(config_dir, "sessions.json")
-    let lock_path = "$path.lock"
-    let lock = try { std.sys.Fs.lock_path(lock_path, .Exclusive)? } catch {
-        err => fail StateError.Io { detail: "lock $lock_path: ${err.path}" },
-    }
-    let encoded = encode_sessions_json(sessions)
-    let write_res: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.write(path, std.bytes.of_str(encoded))?
-        .Ok(())
-    } catch { err => .Err(err) }
-    std.sys.Fs.Lock.release(move lock)
-    if write_res is .Err(err) {
-        fail StateError.Io { detail: "write $path: ${err.path}" }
     }
 }
 
@@ -237,8 +268,7 @@ pub fn upsert_session(config_dir: str, session: SessionState)
     let lock = try { std.sys.Fs.lock_path(lock_path, .Exclusive)? } catch {
         err => fail StateError.Io { detail: "lock $lock_path: ${err.path}" },
     }
-    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
-    let map = match text_opt {
+    let map = match read_optional_text(path) {
         .Some(t) => parse_sessions_json(t),
         .None => Map.new(),
     }
@@ -264,8 +294,7 @@ pub fn delete_session(config_dir: str, name: str)
     let lock = try { std.sys.Fs.lock_path(lock_path, .Exclusive)? } catch {
         err => fail StateError.Io { detail: "lock $lock_path: ${err.path}" },
     }
-    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
-    let map = match text_opt {
+    let map = match read_optional_text(path) {
         .Some(t) => parse_sessions_json(t),
         .None => Map.new(),
     }
