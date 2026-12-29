@@ -183,11 +183,18 @@ test "public api create distinguishes NO_RUNTIMES from TOO_MANY_ACTIVE_RUNTIMES 
         } catch { err => .Err(err) }
         assert r3 is .Err(.RateLimited { .. })
 
+        // 4. Long-poll create -> transient 503 on :wait -> retry succeeds -> RemoteRuntime
         TransportStubCtrl.on_json(
             .Post,
             "/v1beta/runtimes",
             200u16,
             r#"{"name":"operations/op-ok","done":false}"#,
+        )
+        TransportStubCtrl.on_json(
+            .Get,
+            "/v1/operations/op-ok:wait",
+            503u16,
+            r#"{"error":{"message":"transient"}}"#,
         )
         TransportStubCtrl.on_json(
             .Get,
@@ -198,6 +205,11 @@ test "public api create distinguishes NO_RUNTIMES from TOO_MANY_ACTIVE_RUNTIMES 
         let rt = public_create_runtime("tok", .Some("proj-1"), .Some("G4"), .None, false)?
         assert rt.name == "runtimes/r-abc"
         assert rt.accelerator == "G4"
+        // Verify :wait request carries >= 90s timeout so headers_ms never clips 30s server waits.
+        let reqs = TransportStubCtrl.requests()
+        let last = reqs[reqs.len() - 1]
+        assert last.url.contains(":wait?timeout=30s")
+        assert last.idle_timeout_ms >= 90_000
     }
 }
 

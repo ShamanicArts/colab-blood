@@ -387,6 +387,34 @@ priv fn classify_operation_error(
     fail ColabError.ApiError { status, detail: msg }
 }
 
+priv fn request_with_transient_retries(req: HttpRequest, max_retries: u64) -> HttpResponse
+    needs { Transport } fails { ColabError } {
+    let attempt: u64 = 0
+    loop {
+        let res: Result<HttpResponse, TransportError> = try {
+            .Ok(Transport.request(req)?)
+        } catch { err => .Err(err) }
+        match move res {
+            .Ok(resp) => {
+                let retryable_status = resp.status == 502u16 || resp.status == 503u16 || resp.status == 504u16
+                if retryable_status && attempt < max_retries {
+                    attempt += 1
+                    continue
+                }
+                return resp
+            },
+            .Err(.Timeout { detail }) => {
+                if attempt < max_retries {
+                    attempt += 1
+                    continue
+                }
+                fail ColabError.Transport { err: .Timeout { detail } }
+            },
+            .Err(err) => fail ColabError.Transport { err },
+        }
+    }
+}
+
 pub fn public_create_runtime(
     access_token: str,
     quota_project: Option<str>,
@@ -429,13 +457,11 @@ pub fn public_create_runtime(
 
     let create_url = "$COLAB_PUBLIC_API/v1beta/runtimes?runtimeId=$runtime_id&requestId=$request_id"
     let req = add_public_headers(
-        HttpRequest.post_json(create_url, payload).with_timeout(60_000, 60_000),
+        HttpRequest.post_json(create_url, payload).with_timeout(120_000, 120_000),
         access_token,
         quota_project,
     )
-    let resp = try { Transport.request(req)? } catch {
-        err => fail ColabError.Transport { err },
-    }
+    let resp = request_with_transient_retries(req, 2)?
     let op_body = check_http_response(resp)?
 
     let polls: u64 = 0
@@ -465,14 +491,13 @@ pub fn public_create_runtime(
             err => fail ColabError.BadResponse { detail: "missing operation name: ${err.format()}" },
         }
         let wait_url = "$COLAB_PUBLIC_API/v1/$op_name:wait?timeout=30s"
+        // Give 90s client-side headers/total timeout so we never race Google's 30s server wait.
         let wait_req = add_public_headers(
-            HttpRequest.get(wait_url).with_timeout(45_000, 45_000),
+            HttpRequest.get(wait_url).with_timeout(90_000, 90_000),
             access_token,
             quota_project,
         )
-        let wait_resp = try { Transport.request(wait_req)? } catch {
-            err => fail ColabError.Transport { err },
-        }
+        let wait_resp = request_with_transient_retries(wait_req, 2)?
         op_body = check_http_response(wait_resp)?
     }
 }

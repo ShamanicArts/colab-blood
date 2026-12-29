@@ -33,7 +33,15 @@ priv fn map_client_err(err: http.ClientError) -> TransportError {
             .InvalidUrl { detail } => .InvalidUrl { detail: detail.clone() },
             .Dns { host, detail } => .Dns { host: host.clone(), detail: detail.clone() },
             .Tls { kind: _, detail } => .Tls { detail: detail.clone() },
-            .Timeout { phase: _ } => .Timeout { detail: "HTTP request timed out" },
+            .Timeout { phase } => {
+                let pname = match phase {
+                    .Connect => "connect",
+                    .Header => "headers",
+                    .Idle => "idle",
+                    .Total => "total",
+                }
+                .Timeout { detail: "HTTP request timed out ($pname phase)" }
+            },
             .Connect { detail } => .Network { detail: detail.clone() },
             .Transport { detail } => .Network { detail: detail.clone() },
             .BodyRead { detail } => .Network { detail: detail.clone() },
@@ -54,10 +62,19 @@ priv fn build_http_request(req: HttpRequest) -> http.ClientRequest fails { Trans
         .Put => .Put,
         .Delete => .Delete,
     }
+    // Never clamp headers_ms below the request's idle budget — long-poll RPCs like
+    // `operations:wait?timeout=30s` hold response headers past 30s including RTT.
+    let eff_headers_ms: u64 = if req.idle_timeout_ms > 30_000 {
+        req.idle_timeout_ms
+    } else if req.idle_timeout_ms == 0 {
+        120_000
+    } else {
+        30_000
+    }
     let creq = http.ClientRequest.new(m, req.url)
         .with_timeout(http.ClientTimeout {
             connect_ms: 15_000,
-            headers_ms: 30_000,
+            headers_ms: eff_headers_ms,
             total_ms: req.timeout_ms,
             idle_ms: req.idle_timeout_ms,
         })
