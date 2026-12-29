@@ -36,7 +36,7 @@ colab-blood new --gpu L4 -s train1
 colab-blood attach -s recovered            # attach an existing remote runtime
 colab-blood exec -s train1 "import torch; print(torch.cuda.get_device_name(0))"
 colab-blood restart-kernel -s train1
-colab-blood upload -s train1 ./dataset.tar /content/dataset.tar    # 1 MiB chunked streaming
+colab-blood upload -s train1 ./dataset.tar /content/dataset.tar    # 16 MiB chunked streaming (--chunk-mb N; use --transport=openssl for fastest high-RTT bulk uploads)
 colab-blood download -s train1 /content/model.gguf ./model.gguf    # 1 MiB streaming + SHA-256
 colab-blood ssh -s train1 -- nvidia-smi                            # OpenSSH over /colab/ssh
 colab-blood stop --all                                             # stops sessions tracked in active config-dir

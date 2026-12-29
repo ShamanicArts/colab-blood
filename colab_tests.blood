@@ -29,6 +29,10 @@ test "parse_cli_args selects transports, auth, backend, and rejects gpu+tpu" {
     let p6 = parse_cli_args(["ssh", "-s", "dev", "-i", "~/.ssh/id_ed25519", "--", "nvidia-smi"], .None)?
     assert p6.cmd == .Ssh { proxy_mode: false, pubkey: .Some("~/.ssh/id_ed25519"), remote_cmd: ["nvidia-smi"] }
 
+    let p7 = parse_cli_args(["upload", "--chunk-mb", "24", "big.tar", "/content/big.tar"], .None)?
+    assert p7.cmd == .Upload { local_path: "big.tar", remote_path: .Some("/content/big.tar"), chunk_bytes: 24 * 1_048_576 }
+    assert UPLOAD_CHUNK_BYTES == 16_777_216
+
     let bad_combo: Result<ParsedCli, CliParseError> = try {
         .Ok(parse_cli_args(["new", "--gpu", "T4", "--tpu", "V5E1"], .None)?)
     } catch { err => .Err(err) }

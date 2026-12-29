@@ -36,7 +36,7 @@ pub enum Command {
     Run { script_path: str, timeout_secs: u64, env_vars: Vec<(str, str)> },
     Ls { remote_path: str },
     Download { remote_path: str, local_path: Option<str> },
-    Upload { local_path: str, remote_path: Option<str> },
+    Upload { local_path: str, remote_path: Option<str>, chunk_bytes: u64 },
     Rm { remote_path: str },
     Ssh { proxy_mode: bool, pubkey: Option<str>, remote_cmd: Vec<str> },
 }
@@ -94,8 +94,8 @@ pub fn help_text() -> str {
       ls   [-s NAME] [PATH]      List files on the runtime (default: content)
       download [-s NAME] <REMOTE> [LOCAL]
                                  Stream-download via /files/ (1 MiB chunks, flat RSS, SHA-256)
-      upload [-s NAME] <LOCAL> [REMOTE]
-                                 Chunked streaming upload (1 MiB slices, flat RSS)
+      upload [-s NAME] [--chunk-mb N] <LOCAL> [REMOTE]
+                                 Chunked streaming upload (default 16 MiB slices, flat RSS)
       rm   [-s NAME] <REMOTE>    Remove a remote file
       ssh  [-s NAME] [--proxy-mode] [-i|--pubkey PATH] [-- CMD...]
                                  Launch OpenSSH over /colab/ssh (or act as ProxyCommand)
@@ -401,11 +401,41 @@ pub fn parse_cli_args(args: Vec<str>, env_transport: Option<str>) -> ParsedCli f
     }
 
     if sub == "upload" {
-        if sub_args.len() == 0 || sub_args.len() > 2 {
-            fail CliParseError.BadArg { detail: "upload expects <local_path> [remote_path]" }
+        let chunk_bytes: u64 = UPLOAD_CHUNK_BYTES
+        let pos: Vec<str> = []
+        let j: u64 = 0
+        while j < sub_args.len() {
+            let sa = sub_args[j]
+            if sa == "--chunk-mb" {
+                if j + 1 >= sub_args.len() { fail CliParseError.BadArg { detail: "--chunk-mb requires a positive integer" } }
+                let mb = try { std.num.parse_u64(sub_args[j + 1])? } catch {
+                    std.Malformed { .. } | std.Overflow {} => fail CliParseError.BadArg { detail: "invalid --chunk-mb '${sub_args[j + 1]}'" },
+                }
+                if mb == 0 || mb > 128 {
+                    fail CliParseError.BadArg { detail: "--chunk-mb must be between 1 and 128" }
+                }
+                chunk_bytes = mb * 1_048_576
+                j += 2
+            } else if sa.starts_with("--chunk-mb=") {
+                let raw_mb = sa[11..sa.len()].clone()
+                let mb = try { std.num.parse_u64(raw_mb)? } catch {
+                    std.Malformed { .. } | std.Overflow {} => fail CliParseError.BadArg { detail: "invalid --chunk-mb='$raw_mb'" },
+                }
+                if mb == 0 || mb > 128 {
+                    fail CliParseError.BadArg { detail: "--chunk-mb must be between 1 and 128" }
+                }
+                chunk_bytes = mb * 1_048_576
+                j += 1
+            } else {
+                pos.push(sa.clone())
+                j += 1
+            }
         }
-        let remote_path: Option<str> = if sub_args.len() == 2 { .Some(sub_args[1].clone()) } else { .None }
-        return ParsedCli { opts, cmd: .Upload { local_path: sub_args[0].clone(), remote_path } }
+        if pos.len() == 0 || pos.len() > 2 {
+            fail CliParseError.BadArg { detail: "upload expects [--chunk-mb N] <local_path> [remote_path]" }
+        }
+        let remote_path: Option<str> = if pos.len() == 2 { .Some(pos[1].clone()) } else { .None }
+        return ParsedCli { opts, cmd: .Upload { local_path: pos[0].clone(), remote_path, chunk_bytes } }
     }
 
     if sub == "rm" {
@@ -1035,14 +1065,14 @@ pub fn dispatch_cli(parsed: ParsedCli) -> u8
             println("Downloaded $remote_path -> $dest (${stats.bytes_written} bytes, sha256=${stats.sha256_hex})")
             0u8
         },
-        .Upload { local_path, remote_path } => {
+        .Upload { local_path, remote_path, chunk_bytes } => {
             let st = match pick_session(config_dir, opts.session) {
                 .Ok(s) => s,
                 .Err(msg) => { eprintln("error: $msg"); return 1u8 }
             }
             let _ = refresh_session_token_if_needed(config_dir, mut st, quota_project)
             let target = remote_path ?? basename_of(local_path)
-            let bytes = try { remote_upload_file(st, local_path, target)? } catch {
+            let bytes = try { remote_upload_file_chunked(st, local_path, target, chunk_bytes)? } catch {
                 err => { eprintln("error: ${err.describe()}"); return 1u8 }
             }
             println("Uploaded $local_path -> $target ($bytes bytes)")

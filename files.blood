@@ -8,8 +8,9 @@
 ///   (`chunk: 1, 2, ..., -1`), keeping peak RAM flat even on multi-GB uploads.
 namespace colab_blood
 
-/// 1 MiB raw bytes per upload chunk (base64 expands to ~1.33 MiB per PUT).
-pub const UPLOAD_CHUNK_BYTES: u64 = 1_048_576
+/// 16 MiB raw bytes per upload chunk (~21.3 MiB base64 JSON per PUT, ~55 MiB peak RAM,
+/// avoiding high-RTT TCP slow-start & per-chunk TLS handshake overhead on large uploads).
+pub const UPLOAD_CHUNK_BYTES: u64 = 16_777_216
 
 @derive(std.Eq, std.Show)
 pub struct RemoteFileEntry {
@@ -283,7 +284,7 @@ pub fn remote_upload_file_chunked(
     }
 }
 
-/// Uploads a local file using 1 MiB chunked streaming (`UPLOAD_CHUNK_BYTES`).
+/// Uploads a local file using `UPLOAD_CHUNK_BYTES` (16 MiB) chunked streaming.
 pub fn remote_upload_file(session: SessionState, local_path: str, remote_path: str) -> u64
     needs { Transport, std.sys.Fs } fails { FileOpError } {
     remote_upload_file_chunked(session, local_path, remote_path, UPLOAD_CHUNK_BYTES)?

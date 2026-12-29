@@ -9,8 +9,9 @@
 namespace colab_blood
 
 priv const OSSL_DEFAULT_HANDSHAKE_TIMEOUT_NS: u64 = 30_000_000_000
-priv const OSSL_WRITE_CHUNK_MAX: u64 = 16_384
-priv const OSSL_RECV_CHUNK: u64 = 16_384
+priv const OSSL_RECORD_MAX: u64 = 16_384
+priv const OSSL_WRITE_BATCH_MAX: u64 = 262_144
+priv const OSSL_RECV_CHUNK: u64 = 65_536
 
 @derive(Copy)
 priv enum OsslSlotState {
@@ -682,37 +683,18 @@ pub layer colab_blood.OpenSslHttpTls: http.Tls
             if conn.failed {
                 fail ossl_make_err(conn.server_name, .Closed, "TLS connection failed")
             }
-            let sealed_n: u64 = 0
-            if data.len() > 0 && conn.tx_at >= conn.tx.len() {
-                let take = if data.len() > OSSL_WRITE_CHUNK_MAX { OSSL_WRITE_CHUNK_MAX } else { data.len() }
-                let chunk: Vec<u8> = Vec.with_capacity(take)
-                for i in 0..take { chunk.push(data[i]) }
-                try {
-                    tls.Tls.seal(conn.conn, chunk.view_of(), mut conn.tx)?
-                } catch {
-                    err => {
-                        conn.failed = true
-                        fail ossl_map_tls_err(err, conn.server_name)
-                    },
-                }
-                sealed_n = take
-            }
-            loop {
+            // 1. Drain any leftover ciphertext from a prior call first so non-empty `data`
+            // never stalls and returns `Some(0)`.
+            while conn.tx_at < conn.tx.len() {
                 let flushed = try { ossl_try_flush_tx(mut conn)? } catch {
                     err => {
                         conn.failed = true
                         fail ossl_make_err(conn.server_name, .Closed, "TLS socket send: ${err.path}")
                     },
                 }
-                if flushed {
-                    break .Ok(.Some(sealed_n))
-                }
-                if sealed_n > 0 {
-                    // Already sealed into tx buffer; report accepted bytes so caller never double-seals.
-                    break .Ok(.Some(sealed_n))
-                }
+                if flushed { break }
                 if deadline is .Some(dl) && std.sys.Clock.now() >= dl {
-                    break .Ok(.None)
+                    break
                 }
                 let ready = try {
                     ossl_wait_fd(mut conn.poll, mut conn.events, conn.fd, true, deadline)?
@@ -722,9 +704,41 @@ pub layer colab_blood.OpenSslHttpTls: http.Tls
                         fail ossl_make_err(conn.server_name, .Closed, "TLS poll wait: ${err.path}")
                     },
                 }
-                if !ready {
-                    break .Ok(.None)
+                if !ready { break }
+            }
+            if conn.tx_at < conn.tx.len() {
+                .Ok(.None)
+            } else if data.len() == 0 {
+                .Ok(.Some(0))
+            } else {
+                // 2. Seal up to 256 KiB (in 16 KiB TLS 1.3 records) into conn.tx in one batch
+                // to keep the kernel TCP send window saturated on high-RTT links.
+                let batch_end = if data.len() > OSSL_WRITE_BATCH_MAX { OSSL_WRITE_BATCH_MAX } else { data.len() }
+                let pos: u64 = 0
+                while pos < batch_end {
+                    let rem = batch_end - pos
+                    let rec = if rem > OSSL_RECORD_MAX { OSSL_RECORD_MAX } else { rem }
+                    let chunk: Vec<u8> = Vec.with_capacity(rec)
+                    for i in 0..rec { chunk.push(data[pos + i]) }
+                    try {
+                        tls.Tls.seal(conn.conn, chunk.view_of(), mut conn.tx)?
+                    } catch {
+                        err => {
+                            conn.failed = true
+                            fail ossl_map_tls_err(err, conn.server_name)
+                        },
+                    }
+                    pos += rec
                 }
+                // Best-effort non-blocking flush of sealed ciphertext; any remainder drains on
+                // the next call or final empty flush so caller never double-seals `batch_end`.
+                let _ = try { ossl_try_flush_tx(mut conn)? } catch {
+                    err => {
+                        conn.failed = true
+                        fail ossl_make_err(conn.server_name, .Closed, "TLS socket send: ${err.path}")
+                    },
+                }
+                .Ok(.Some(batch_end))
             }
         } catch {
             err => .Err(err),
