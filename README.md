@@ -2,7 +2,7 @@
 
 Native, zero-slop Google Colab CLI written in **Blood 0.0.26** using Ports & Adapters (`service` + `layer`), sharing existing OS keyring credentials (`google-colab-cli` / `oauth_token`) and `~/.config/colab-cli/{settings,sessions}.json` losslessly (preserving unknown upstream fields).
 
-> **Status:** Early alpha / active development (`0.2.0-blood`). Live-verified on Linux x86_64 against Google Colab Public API, Jupyter WebSockets, streaming `/files/` downloads, chunked 1 MiB uploads, `attach`, `restart-kernel`, and automatic proxy token refresh on both Pure Blood TLS 1.3 and OpenSSL 3.0+ TLS 1.3.
+> **Status:** Early alpha (`v0.1.0`). Live-verified on Linux x86_64 against Google Colab Public API, Jupyter WebSockets, streaming `/files/` downloads, chunked 1 MiB uploads, `attach`, `restart-kernel`, and automatic proxy token refresh on both Pure Blood TLS 1.3 and OpenSSL TLS 1.3.
 
 ## Architecture (3 Orthogonal Ports & Adapters Axes)
 

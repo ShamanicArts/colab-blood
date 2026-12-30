@@ -1,7 +1,7 @@
 /// CLI argument parser, automatic runtime proxy token refresh, and command dispatcher.
 namespace colab_blood
 
-pub const VERSION: str = "0.2.0-blood"
+pub const VERSION: str = "0.1.0"
 
 /// Refresh runtime proxy tokens proactively 3 minutes before expiry.
 priv const PROXY_TOKEN_SKEW_SECS: i64 = 180
