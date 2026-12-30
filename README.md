@@ -4,6 +4,14 @@ Native, zero-slop Google Colab CLI written in **Blood 0.0.26** using Ports & Ada
 
 > **Status:** Early alpha (`v0.1.0`). Live-verified on Linux x86_64 against Google Colab Public API, Jupyter WebSockets, streaming `/files/` downloads, chunked 1 MiB uploads, `attach`, `restart-kernel`, and automatic proxy token refresh on both Pure Blood TLS 1.3 and OpenSSL TLS 1.3.
 
+## Quick Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ShamanicArts/colab-blood/main/install.sh | sh
+```
+
+Downloads the latest [GitHub Release](https://github.com/ShamanicArts/colab-blood/releases/latest), verifies `SHA256SUMS.txt`, and installs `colab-blood` to `~/.local/bin` (override with `INSTALL_DIR=...` or pin `VERSION=v0.1.0`). Prebuilt binaries target Arch Linux `x86_64` (`libssl.so.4`); on other distros, build from source below.
+
 ## Architecture (3 Orthogonal Ports & Adapters Axes)
 
 Every command talks strictly through typed Blood service ports ([ports.blood](ports.blood)), composed in one `provide` root ([main.blood](main.blood)):
